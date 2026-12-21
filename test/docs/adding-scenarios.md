@@ -114,10 +114,16 @@ records outcomes for one binary and diffs two recordings (see
 | migration-repairs-gmail-label-unread | V11 recounts threads whose label `_u` 0df7864 left as a boolean (1bad091 precedence) | fake (gmail) | pass (fails on eb246b6) |
 | migration-repairs-ghost-folder-refs | V11 recounts a thread listing INBOX with no message there (state written with `db.sql`) | fake | pass (fails on eb246b6) |
 | migration-v11-from-v10-db | 0df7864 -> eb246b6 -> V11 alone: prints "Running Migration", recounts a boolean `_u` and one V10 arithmetic turned into a wrong integer | fake (gmail) | pass (fails on eb246b6) |
+| contacts-from-sent-mail | found-in-mail contact names from old Apple Mail headers (`"<a@b>"`, `")"`, a quoted encoded-word); a later name fills a blank one | fake, dovecot | pass (fails on f7b0239) |
+| migration-v13-repairs-contacts | V13 repairs those names and CardDAV rows written with a grouped EMAIL or an empty FN | fake | pass |
+| contacts-from-received-mail | found-in-mail contacts from received mail's From/To/Cc, scored 10 per sent and 1 per received message; none from Junk, Trash, drafts or mass mail | fake, dovecot | pass (fails on 5b8f6bd) |
+| migration-v16-recounts-contacts | V16 rescores every mail contact from every message, keeping names and the hidden flag | fake | pass |
 
 Gaps worth filling next: iCloud / Outlook / NetEase behaviour needs recordings
 (`tools/record_personality.py`) before their quirks can be asserted; `--mode test` and the
-#135 EHLO fallback have no scenario; there is no live-account smoke. (Gmail send / Gmail
+#135 EHLO fallback have no scenario; there is no live-account smoke. CalDAV and CardDAV run
+against `fakedav/` (README, "CalDAV and CardDAV", which lists what they don't cover yet). There is
+no Google People server kind, so `GoogleContactsWorker` ingest is not exercised at all. (Gmail send / Gmail
 label tasks, migration from a pre-placements DB, the 1024-header truncation back-off and
 the modseq-gap truncation are now covered by the scenarios added above.)
 
@@ -193,15 +199,21 @@ Engine interface
   `queue_task()` fills them in. A `null` where the engine expects a string aborts the whole
   process (`catch (...) { abort(); }` in the stdin loop) - it looks like a crash, but it is
   your JSON. Drafts additionally need `aid`, `v`, `date` inside `draft`.
-- **`--verbose` is required** for foreground-idle detection (it reads `sent N IDLE` from the
-  log) and for the IMAP transcript you will want anyway. It rotates the log every 5 MB; the
-  tailer follows `.log.1`.
+- **`--verbose` is required** for the IMAP transcript you will want anyway (and for
+  foreground-idle detection on the ab/ baselines, which reads `sent N IDLE` from the log). It
+  rotates the log every 5 MB; the tailer follows `.log.1`.
 - **Skipped folders never clear `busy`** (the `\All` mailbox): use `quiescence:
   {ignore_busy: [...]}` in the scenario or the wait never ends.
-- **There is no "sync finished" signal.** Quiescence is inferred (README). If a wait times
-  out, `describe()` in the report says which condition was unmet
-  (`waiting because: ...`); usually it is a folder left busy or the background worker looping.
-- The background worker sleeps 120 s between passes; `sync: pass` sends `wake-workers`.
+- **Quiescence comes from the engine's worker-state events** (README). If a wait times out,
+  `describe()` in the report says which condition was unmet (`waiting because: ...`) and
+  shows the last event from each worker; usually it is a folder left busy or the background
+  worker looping. A wait returns as soon as the engine is idle, so it does not cover a server
+  change the engine has not been told about yet (see Timing). Nor does it cover work the
+  engine runs on its own threads: `search-remote` and `sync-calendar` count as handled once
+  dispatched, so wait on their result (`search:` does by default) or a log line.
+- The background worker sleeps 120 s between passes, and after a retryable error; `sync:
+  pass` sends `wake-workers`, and every quiescence wait re-sends it to a worker that went to
+  sleep after an error, so a scenario never waits out the retry interval.
   Deep/shallow/gap scans are gated on `lastDeep`/`lastShallow` timestamps; `force_scans`
   backdates them in the DB (the stopgap until the engine reads intervals from the environment).
 - On Gmail, the engine detects Gmail by the `X-GM-EXT-1` capability, not by `provider`, so

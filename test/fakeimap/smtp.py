@@ -1,12 +1,13 @@
 """
 A small SMTP server for exercising the engine's send path: EHLO/HELO, AUTH PLAIN/LOGIN,
-MAIL/RCPT/DATA, and optional Postfix-style HELO validation (PR #135). Delivered messages are
+MAIL/RCPT/DATA, optional implicit TLS, and optional Postfix-style HELO validation (PR #135). Delivered messages are
 kept in memory for assertions, and an `inbox` Store mailbox can be given to model a server
 that delivers mail the user sends to themself back into their own INBOX.
 """
 import base64
 import re
 import socketserver
+import ssl
 import threading
 import time
 from typing import Optional
@@ -69,13 +70,25 @@ class _Handler(socketserver.StreamRequestHandler):
                     self.send(f"250-{srv.hostname}")
                     self.send("250-SIZE 35882577")
                     self.send("250-8BITMIME")
-                    self.send("250-AUTH PLAIN LOGIN")
+                    self.send("250-AUTH PLAIN LOGIN XOAUTH2")
                     self.send("250 ENHANCEDSTATUSCODES")
                 else:
                     self.send(f"250 {srv.hostname}")
             elif verb == "AUTH":
                 mech, _, initial = arg.partition(" ")
-                if mech.upper() == "PLAIN":
+                if srv.auth_response:
+                    if not initial and mech.upper() != "LOGIN":
+                        self.send("334 ")
+                        self.rfile.readline()
+                    self.send(srv.auth_response)
+                    continue
+                if mech.upper() == "XOAUTH2":
+                    if not initial:
+                        self.send("334 ")
+                        initial = self.rfile.readline().strip().decode()
+                    m = re.search(rb"auth=Bearer ([^\x01]+)", base64.b64decode(initial))
+                    ok = srv.oauth_tokens is not None and m is not None and m.group(1).decode() in srv.oauth_tokens
+                elif mech.upper() == "PLAIN":
                     if not initial:
                         self.send("334 ")
                         initial = self.rfile.readline().strip().decode()
@@ -140,7 +153,8 @@ class _TCP(socketserver.ThreadingTCPServer):
 class FakeSmtpServer:
     def __init__(self, host="127.0.0.1", port=0, credentials=("test", "pass"), hostname="mail.example.test",
                  require_auth=True, reject_non_fqdn_helo=False, deliver_to=None, sent_copy=None,
-                 deliver_delay: float = 0, sent_copy_delay: float = 0):
+                 deliver_delay: float = 0, sent_copy_delay: float = 0, rewrite_message_id: bool = False,
+                 tls_context: Optional[ssl.SSLContext] = None, auth_response: Optional[str] = None):
         """deliver_to: optional (Store, mailbox, address) - messages sent to `address` are appended
         to that mailbox, as a real server delivers self-addressed mail back to the sender.
         sent_copy: optional (Store, mailbox) - every submitted message is also appended there,
@@ -149,8 +163,17 @@ class FakeSmtpServer:
         sent_copy_delay: seconds between accepting a message and filing that copy; Exchange
         Online made it visible 0.5-3.5 s after the 250, twice 6-8 s, once ~3 min (live O365
         sends, 2026-09-27).
+        rewrite_message_id: replace the Message-ID of every accepted message with one of the
+        server's own and keep the client's in X-Microsoft-Original-Message-ID, as Outlook.com
+        (smtp-mail.outlook.com) does to the copy it files in Sent Items and to what it delivers
+        (live.fr account, 2026-10-22). `messages` keeps what the client submitted.
         deliver_delay: seconds between accepting a self-addressed message and delivering it,
-        for a hand-driven client (tools/cyrus_server.py); scenarios use hold()/release()."""
+        for a hand-driven client (tools/cyrus_server.py); scenarios use hold()/release().
+        tls_context: serve implicit TLS (SMTPS, "SSL / TLS" in account settings) with it.
+        auth_response: answer every AUTH with this line instead, e.g. Exchange Online's
+        "535 5.7.139 Authentication unsuccessful, SmtpClientAuthentication is disabled for the
+        Tenant." (https://aka.ms/smtp_auth_disabled).
+        oauth_tokens (attribute): when set, AUTH XOAUTH2 accepts these bearer tokens."""
         self.host, self.port = host, port
         self.credentials = credentials
         self.hostname = hostname
@@ -159,7 +182,11 @@ class FakeSmtpServer:
         self.deliver_to = deliver_to
         self.sent_copy = sent_copy
         self.sent_copy_delay = sent_copy_delay
+        self.rewrite_message_id = rewrite_message_id
         self.deliver_delay = deliver_delay
+        self.tls_context = tls_context
+        self.auth_response = auth_response
+        self.oauth_tokens: Optional[set] = None
         self.messages: list = []
         self.held: Optional[list] = None   # self-addressed deliveries waiting for release()
         self.lock = threading.Lock()
@@ -169,7 +196,30 @@ class FakeSmtpServer:
     def log(self, direction, line):
         self.transcript.append((time.time(), direction, line))
 
+    def _rewritten(self, msg: SmtpMessage) -> SmtpMessage:
+        head, sep, body = msg.raw.partition(b"\r\n\r\n")
+        lines = head.split(b"\r\n")
+        kept, original, skipping = [], None, False
+        for line in lines:
+            if skipping and line[:1] in (b" ", b"\t"):
+                original += b" " + line.strip()
+                continue
+            skipping = False
+            if line.lower().startswith(b"message-id:"):
+                original = line.split(b":", 1)[1].strip()
+                skipping = True
+                continue
+            kept.append(line)
+        server_id = b"<GVAP278MB%06dCDCE510576C6EF0203%s@GVAP278MB732740.CHEP278.PROD.OUTLOOK.COM>" % (
+            len(self.messages), str(int(time.time() * 1000) % 100000).encode())
+        kept.insert(0, b"Message-ID: " + server_id)
+        if original:
+            kept.append(b"X-Microsoft-Original-Message-ID: " + original)
+        return SmtpMessage(msg.helo, msg.sender, msg.recipients, b"\r\n".join(kept) + sep + body)
+
     def deliver(self, msg: SmtpMessage):
+        if self.rewrite_message_id:
+            msg = self._rewritten(msg)
         if self.sent_copy:
             store, mailbox = self.sent_copy
             if self.sent_copy_delay:
@@ -210,6 +260,14 @@ class FakeSmtpServer:
     def start(self):
         self._server = _TCP((self.host, self.port), _Handler)
         self._server.owner = self
+        if self.tls_context:
+            raw_accept = self._server.get_request
+            tls_context = self.tls_context
+
+            def get_request():
+                sock, addr = raw_accept()
+                return tls_context.wrap_socket(sock, server_side=True), addr
+            self._server.get_request = get_request
         self.port = self._server.server_address[1]
         threading.Thread(target=self._server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
         return self

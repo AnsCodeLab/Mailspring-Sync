@@ -11,6 +11,8 @@ the server side by harness.servers.base.Server.truth(), which is what makes
 import json
 import sqlite3
 from dataclasses import dataclass
+from typing import Optional
+from urllib.parse import urlparse
 
 
 @dataclass(frozen=True)
@@ -129,6 +131,64 @@ def folder_status(conn: sqlite3.Connection) -> dict:
 
 def tasks(conn: sqlite3.Connection) -> list:
     return [dict(id=r["id"], status=r["status"], data=json.loads(r["data"])) for r in conn.execute("SELECT id, status, data FROM Task")]
+
+
+def contact(conn: sqlite3.Connection, source: str, *, email: Optional[str] = None, id: Optional[str] = None) -> Optional[dict]:
+    """One Contact row of `source` ('mail', 'carddav', ...) by email or id, with its `refs`
+    score, `hidden` flag and the content of its ContactSearch row (`search`, None if it has
+    none)."""
+    where, value = ("email", email.lower()) if email is not None else ("id", id)
+    row = conn.execute(f"SELECT id, email, json_extract(data, '$.name') AS name, refs, hidden FROM Contact "
+                       f"WHERE source = ? AND {where} = ?", (source, value)).fetchone()
+    if not row:
+        return None
+    search = conn.execute("SELECT content FROM ContactSearch WHERE content_id = ?", (row["id"],)).fetchone()
+    return {"id": row["id"], "email": row["email"], "name": row["name"], "refs": row["refs"],
+            "hidden": bool(row["hidden"]), "search": search[0] if search else None}
+
+
+def graph_contact(conn: sqlite3.Connection, graph_id: str) -> Optional[dict]:
+    """The Contact row holding Graph contact `graph_id`, shaped like contact(), with the row's
+    JSON (`json`) as the engine streams it."""
+    row = conn.execute("SELECT id, email, json_extract(data, '$.name') AS name, refs, hidden, data FROM Contact "
+                       "WHERE source = 'graph' AND json_extract(data, '$.info.id') = ?", (graph_id,)).fetchone()
+    if not row:
+        return None
+    search = conn.execute("SELECT content FROM ContactSearch WHERE content_id = ?", (row["id"],)).fetchone()
+    return {"id": row["id"], "email": row["email"], "name": row["name"], "refs": row["refs"],
+            "hidden": bool(row["hidden"]), "search": search[0] if search else None, "json": json.loads(row["data"])}
+
+
+def dav_events(conn: sqlite3.Connection) -> dict:
+    """{calendar path: {event href: etag}} of the CalDAV rows. An event's rows (a series and its
+    exceptions) share one href."""
+    out = {r["id"]: (r["path"], {}) for r in conn.execute("SELECT id, json_extract(data, '$.path') AS path FROM Calendar")}
+    for r in conn.execute("SELECT calendarId, json_extract(data, '$.href') AS href, etag FROM Event"):
+        out.setdefault(r["calendarId"], (f"unlisted calendar {r['calendarId']}", {}))[1][r["href"]] = r["etag"]
+    return dict(out.values())
+
+
+def dav_contacts(conn: sqlite3.Connection) -> dict:
+    """{address book path: {card href: etag}} of the CardDAV rows."""
+    def path_of(url: str) -> str:   # a book found through the guessed root has no scheme
+        return urlparse(url if "://" in url else f"https://{url}").path
+
+    out = {r["id"]: (path_of(r["url"]), {}) for r in conn.execute(
+        "SELECT id, json_extract(data, '$.url') AS url FROM ContactBook WHERE json_extract(data, '$.source') = 'carddav'")}
+    for r in conn.execute("SELECT bookId, json_extract(data, '$.info.href') AS href, etag FROM Contact WHERE source = 'carddav'"):
+        out.setdefault(r["bookId"], (f"unlisted book {r['bookId']}", {}))[1][r["href"]] = r["etag"]
+    return dict(out.values())
+
+
+def compare_dav(server: dict, local: dict, missing: list) -> list:
+    """Differences between two {collection path: {href: etag}} maps."""
+    out = [f"{path} is {'on the server only' if path in server else 'stored locally only'}" for path in sorted(set(server) ^ set(local))]
+    for path in sorted(set(server) & set(local)):
+        want = {href: etag for href, etag in server[path].items() if href not in missing}
+        for href in sorted(set(want) | set(local[path]), key=str):
+            if want.get(href) != local[path].get(href):
+                out.append(f"{href}: stored etag {local[path].get(href)}, the server's is {want.get(href)}")
+    return out
 
 
 def thread_counts(conn: sqlite3.Connection) -> dict:

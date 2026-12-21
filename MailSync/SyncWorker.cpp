@@ -14,6 +14,7 @@
 
 #include "SyncWorker.hpp"
 #include "MailUtils.hpp"
+#include <filesystem>
 #include "MailStoreTransaction.hpp"
 #include "Folder.hpp"
 #include "Label.hpp"
@@ -87,7 +88,24 @@ void SyncWorker::configure()
     MailUtils::configureSessionForAccount(session, account);
 }
 
-void SyncWorker::idleInterrupt()
+string SyncWorker::lastLoginResponse()
+{
+    String * response = session.loginResponse();
+    return response ? response->UTF8Characters() : "";
+}
+
+string SyncWorker::lastLoginResponseCode()
+{
+    String * code = session.loginResponseCode();
+    return code ? code->UTF8Characters() : "";
+}
+
+void SyncWorker::disconnect()
+{
+    session.disconnect();
+}
+
+void SyncWorker::idleInterrupt(const std::function<void()> & whileLocked)
 {
     // called on main / random threads to interrupt idle
     // do not call functions from here to avoid accidentally running on two threads!
@@ -95,6 +113,9 @@ void SyncWorker::idleInterrupt()
     idleShouldReloop = true;
     session.interruptIdle();
     idleCv.notify_one();
+    if (whileLocked) {
+        whileLocked();
+    }
 }
 
 void SyncWorker::idleQueueBodiesToSync(vector<string> & ids) {
@@ -161,7 +182,7 @@ void SyncWorker::idleCycleIteration()
     ErrorCode err = ErrorCode::ErrorNone;
     session.connectIfNeeded(&err);
     if (err != ErrorCode::ErrorNone) {
-        string advice = MailUtils::tlsFailureAdvice(err, session.lastTLSErrorDescription(), session.isObsoleteTLSAllowed());
+        string advice = MailUtils::tlsFailureAdvice(err, session);
         if (advice != "") {
             logger->error("{}", advice);
             throw SyncException(err, "connectIfNeeded: " + advice);
@@ -265,10 +286,21 @@ void SyncWorker::idleCycleIteration()
 
         IMAPFolderStatus remoteStatus = session.folderStatus(&path, &err);
 
+        // A failed STATUS returns a zeroed status; stored, its UIDNEXT 0 / HIGHESTMODSEQ 0 make
+        // the next pass re-fetch the folder. Stream and parse errors drop the session, so they go
+        // to the reconnect path. Anything else is a NO (RFC 3501 §6.3.10 discourages STATUS on the
+        // selected mailbox), which mailcore reports as the non-retryable ErrorNonExistantFolder
+        // that would abort the worker, so the change check is skipped and the IDLE still runs.
+        if (err == ErrorCode::ErrorConnection || err == ErrorCode::ErrorParse) {
+            throw SyncException(err, "folderStatus before IDLE");
+        }
+
         // Note: If we have CONDSTORE but don't have QRESYNC, this if/else may result
         // in us not seeing "vanished" messages until the next shallow sync iteration.
         // Right now I think that's fine.
-        if (session.storedCapabilities()->containsIndex(IMAPCapabilityCondstore)) {
+        if (err != ErrorCode::ErrorNone) {
+            logger->warn("STATUS {} failed ({}); skipping the change check before IDLE", inbox->path(), ErrorCodeToTypeMap[err]);
+        } else if (session.storedCapabilities()->containsIndex(IMAPCapabilityCondstore)) {
             syncFolderChangesViaCondstore(*inbox, remoteStatus, false);
         } else {
             uint32_t uidnext = remoteStatus.uidNext();
@@ -300,11 +332,24 @@ void SyncWorker::idleCycleIteration()
         return;
     }
     if (session.setupIdle()) {
-        logger->info("Idling on folder {}", inbox->path());
+        {
+            // Checked again under idleMtx, after setupIdle: an idleInterrupt() either lands
+            // before the "idle" event (and we reloop) or interrupts the IDLE that follows it, so
+            // an "idle" event after a stdin command was handled means its remote work is done.
+            std::unique_lock<std::mutex> lck(idleMtx);
+            if (idleShouldReloop) {
+                idleShouldReloop = false;
+                session.unsetupIdle();
+                return;
+            }
+            logger->info("Idling on folder {}", inbox->path());
+            SharedDeltaStream()->emitWorkerState("foreground", {{"state", "idle"}});
+        }
         String path = AS_MCSTR(inbox->path());
         session.idle(&path, 0, &err);
         session.unsetupIdle();
         logger->info("Idle exited with code {}", err);
+        SharedDeltaStream()->emitWorkerState("foreground", {{"state", "busy"}});
         idleExitedWithError = (err != ErrorCode::ErrorNone);
         
         // Ben Note: We don't throw these errors because Yandex (maybe others) abruptly and
@@ -314,7 +359,12 @@ void SyncWorker::idleCycleIteration()
     } else {
         logger->info("Connection does not support idling. Locking until more to do...");
         std::unique_lock<std::mutex> lck(idleMtx);
-        idleCv.wait(lck);
+        // The flag is left set for the next iteration to consume, as after an interrupted IDLE.
+        if (!idleShouldReloop) {
+            SharedDeltaStream()->emitWorkerState("foreground", {{"state", "idle"}});
+            idleCv.wait(lck, [&] { return idleShouldReloop.load(); });
+            SharedDeltaStream()->emitWorkerState("foreground", {{"state", "busy"}});
+        }
     }
 }
 
@@ -474,29 +524,11 @@ bool SyncWorker::syncNow()
             firstChunk = true;
         }
         
-        // Step 1.5: Should we skip this folder?
-        //
-        // An \All mailbox (role "all") is a *duplicate view* of messages that also live
-        // in Inbox / Sent / Archive - ProtonMail Bridge's "All Mail" is the common case.
-        // Syncing the extra copy as a placement would double header traffic and rows, file
-        // every thread under "Archive" (the [archive, all] role group), and a delete from
-        // All Mail on Bridge is a delete everywhere. Skip the folder; it is still created so
-        // the client can archive into it. (#137)
-        //
-        // Gmail is the one provider where All Mail is the *primary* message store rather
-        // than a duplicate view: there we sync only all/spam/trash and derive the rest
-        // from X-GM-LABELS, so it must keep syncing.
-        //
-        // Note: this used to be keyed on `containerFolder() != "" && path == "All Mail"`,
-        // which only held for ProtonMail accounts that the client had tagged with a
-        // container folder. Accounts that reach the engine without one (any @proton.me
-        // or custom-domain Bridge account, since the client's provider table only lists
-        // protonmail.com / protonmail.ch / pm.me) fell through and hit the bug.
-        // The legacy `containerFolder` clause is kept so that a Bridge build which does
-        // not advertise SPECIAL-USE (leaving "All Mail" without a role) keeps the exact
-        // behaviour it has today.
-        bool isDuplicateAllMail = (!isGmail && folder->role() == "all") ||
-                                  (account->containerFolder() != "" && folder->path() == "All Mail");
+        // Step 1.5: Should we skip this folder? Syncing a duplicate \All view as a placement
+        // would double header traffic and rows, file every thread under "Archive" (the
+        // [archive, all] role group), and a delete from All Mail on Bridge is a delete
+        // everywhere. The folder is still created so the client can archive into it.
+        bool isDuplicateAllMail = MailUtils::isDuplicateAllMail(account.get(), folder.get(), isGmail);
 
         if (isDuplicateAllMail) {
             logger->info("SyncNow: skipped duplicate \\All folder {}", folder->path());
@@ -673,10 +705,19 @@ bool SyncWorker::syncNow()
                     std::sort(synced.begin(), synced.end(), [](const SyncedMessage & a, const SyncedMessage & b) {
                         return a.uid > b.uid;
                     });
+                    // The range also holds messages moved into the folder, whose bodies are
+                    // usually stored already.
+                    SQLite::Statement bodyStored(store->db(), "SELECT 1 FROM MessageBody WHERE id = ? AND value IS NOT NULL");
                     int count = 0;
                     for (auto & entry : synced) {
                         if (!entry.message->isInInbox(store)) {
                             continue; // skip "all mail" that is not in inbox
+                        }
+                        bodyStored.bind(1, entry.message->id());
+                        bool stored = bodyStored.executeStep();
+                        bodyStored.reset();
+                        if (stored) {
+                            continue;
                         }
                         syncMessageBody(entry.message.get(), folder.get());
                         if (count++ > 30) { break; }
@@ -709,6 +750,9 @@ bool SyncWorker::syncNow()
                 }
                 localStatus[LS_LAST_SHALLOW] = time(0);
                 localStatus[LS_UIDNEXT] = remoteUidnext;
+                // Only this records the modseq a limited CHANGEDSINCE left behind (#208). The scan read every
+                // flag after STATUS; UIDs a truncated scan defers are found again by comparing flags, not modseq.
+                localStatus[LS_HIGHESTMODSEQ] = remoteStatus.highestModSeqValue();
                 // Only mark the deep scan done if it got through the backlog. Otherwise keep
                 // scanning on subsequent iterations instead of waiting out DEEP_SCAN_INTERVAL
                 // between every MAX_FULL_HEADERS_REQUEST_SIZE messages.
@@ -863,6 +907,11 @@ vector<shared_ptr<Folder>> SyncWorker::syncFoldersAndLabels()
         throw SyncException(ErrorCode::ErrorConnection, "syncFoldersAndLabels - fetchAllFolders refused");
     }
     if (err) {
+        // The background pass connects here first, so this is where a rejected certificate shows.
+        string advice = MailUtils::tlsFailureAdvice(err, session);
+        if (advice != "") {
+            logger->error("{}", advice);
+        }
         throw SyncException(err, "syncFoldersAndLabels - fetchAllFolders");
     }
 
@@ -950,8 +999,13 @@ vector<shared_ptr<Folder>> SyncWorker::syncFoldersAndLabels()
         // Eliminate folders the server listed more than once
         removeDuplicateFolders(remoteFolders);
 
-        // Find / create local folders and labels to match the remote ones
-        // Note: We don't assign roles, just create the objects here.
+        // Find / create local folders and labels to match the remote ones. Gmail decides every
+        // role, so each pass sets it again: a role the user or an older build gave a user label
+        // ("Sent Items") goes back to Gmail's. Elsewhere roles are assigned below.
+        vector<string> gmailRoles;
+        if (isGmail) {
+            gmailRoles = MailUtils::rolesForGmailFolders(containerFolderPath, mainPrefix, remoteFolders);
+        }
         for (unsigned int ii = 0; ii < remoteFolders->count(); ii++) {
             IMAPFolder * remote = (IMAPFolder *)remoteFolders->objectAtIndex(ii);
             string remoteId = MailUtils::idForFolder(account->id(), string(remote->path()->UTF8Characters()));
@@ -990,69 +1044,78 @@ vector<shared_ptr<Folder>> SyncWorker::syncFoldersAndLabels()
                 foldersToSync.push_back(local);
             }
 
+            if (isGmail && local->role() != gmailRoles[ii]) {
+                local->setRole(gmailRoles[ii]);
+                if (local->version() > 0) {
+                    roleUpdates.push_back({remoteId, gmailRoles[ii]});
+                }
+            }
             allFoundCategories[remoteId] = local;
         }
 
-        for (auto role : MailUtils::roles()) {
-            bool found = false;
+        if (!isGmail) {
+            // Elsewhere a role is kept once assigned, which is what lets the user choose one.
+            for (auto role : MailUtils::roles()) {
+                bool found = false;
 
-            // If the role is already assigned, skip
-            for (auto it : allFoundCategories) {
-                if (it.second->role() == role) {
+                // If the role is already assigned, skip
+                for (auto it : allFoundCategories) {
+                    if (it.second->role() == role) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (found) {
+                    continue;
+                }
+
+                // find a folder that matches the flags
+                for (unsigned int ii = 0; ii < remoteFolders->count(); ii++) {
+                    IMAPFolder * remote = (IMAPFolder *)remoteFolders->objectAtIndex(ii);
+                    string cr = MailUtils::roleForFolderViaFlags(mainPrefix, remote);
+                    if (cr != role) {
+                        continue;
+                    }
+                    string remoteId = MailUtils::idForFolder(account->id(), string(remote->path()->UTF8Characters()));
+                    if (!allFoundCategories.count(remoteId)) {
+                        logger->warn("-X found folder for role, couldn't find local object for {}", role);
+                        continue;
+                    }
+                    auto & cat = allFoundCategories[remoteId];
+                    cat->setRole(role);
+                    // If this is a newly created item, role is already set on the in-memory object.
+                    // For existing items, record the update to reload fresh inside the transaction.
+                    if (cat->version() > 0) {
+                        roleUpdates.push_back({remoteId, role});
+                    }
                     found = true;
                     break;
                 }
-            }
-            if (found) {
-                continue;
-            }
 
-            // find a folder that matches the flags
-            for (unsigned int ii = 0; ii < remoteFolders->count(); ii++) {
-                IMAPFolder * remote = (IMAPFolder *)remoteFolders->objectAtIndex(ii);
-                string cr = MailUtils::roleForFolderViaFlags(mainPrefix, remote);
-                if (cr != role) {
+                if (found) {
                     continue;
                 }
-                string remoteId = MailUtils::idForFolder(account->id(), string(remote->path()->UTF8Characters()));
-                if (!allFoundCategories.count(remoteId)) {
-                    logger->warn("-X found folder for role, couldn't find local object for {}", role);
-                    continue;
-                }
-                auto & cat = allFoundCategories[remoteId];
-                cat->setRole(role);
-                // If this is a newly created item, role is already set on the in-memory object.
-                // For existing items, record the update to reload fresh inside the transaction.
-                if (cat->version() > 0) {
-                    roleUpdates.push_back({remoteId, role});
-                }
-                found = true;
-                break;
-            }
 
-            if (found) {
-                continue;
-            }
-
-            // find a folder that matches the name
-            for (unsigned int ii = 0; ii < remoteFolders->count(); ii++) {
-                IMAPFolder * remote = (IMAPFolder *)remoteFolders->objectAtIndex(ii);
-                string cr = MailUtils::roleForFolderViaPath(containerFolderPath, mainPrefix, remote);
-                if (cr != role) {
-                    continue;
+                // find a folder that matches the name
+                for (unsigned int ii = 0; ii < remoteFolders->count(); ii++) {
+                    IMAPFolder * remote = (IMAPFolder *)remoteFolders->objectAtIndex(ii);
+                    string cr = MailUtils::roleForFolderViaPath(containerFolderPath, mainPrefix, remote);
+                    if (cr != role) {
+                        continue;
+                    }
+                    string remoteId = MailUtils::idForFolder(account->id(), string(remote->path()->UTF8Characters()));
+                    if (!allFoundCategories.count(remoteId)) {
+                        logger->warn("-X found folder for role, couldn't find local object for {}", role);
+                        continue;
+                    }
+                    auto & cat = allFoundCategories[remoteId];
+                    cat->setRole(role);
+                    if (cat->version() > 0) {
+                        roleUpdates.push_back({remoteId, role});
+                    }
+                    found = true;
+                    break;
                 }
-                string remoteId = MailUtils::idForFolder(account->id(), string(remote->path()->UTF8Characters()));
-                if (!allFoundCategories.count(remoteId)) {
-                    logger->warn("-X found folder for role, couldn't find local object for {}", role);
-                    continue;
-                }
-                auto & cat = allFoundCategories[remoteId];
-                cat->setRole(role);
-                if (cat->version() > 0) {
-                    roleUpdates.push_back({remoteId, role});
-                }
-                found = true;
-                break;
             }
         }
 
@@ -1223,17 +1286,24 @@ SyncWorker::UIDRangeSyncResult SyncWorker::syncFolderUIDRange(Folder & folder, R
         logger->warn("- {}: server applied MESSAGELIMIT, only UIDs {} and up were scanned", remotePath, scannedMinUID);
     }
 
-    clock_t lastSleepClock = clock();
+    // Never sit in a hard loop inserting things into the database for more than 500ms.
+    // Each insert is its own write transaction, and the gap between two is too short for
+    // another connection waiting on the write lock (the foreground worker, another
+    // account's mailsync) to get in. Note: this is wall time; clock() is CPU time summed
+    // over every thread of the process on macOS and Linux. Both insert loops below call
+    // this; the clock restarts after each fetch, so time spent waiting on IMAP never counts.
+    auto lastSleep = std::chrono::steady_clock::now();
+    auto yieldToOtherWriters = [&lastSleep]() {
+        if (std::chrono::steady_clock::now() - lastSleep >= std::chrono::milliseconds(500)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            lastSleep = std::chrono::steady_clock::now();
+        }
+    };
 
     logger->info("- {}: remote={}, local={}, folderId={}", remotePath, remote->count(), local.size(), folder.id());
 
     for (int ii = ((int)remote->count()) - 1; ii >= 0; ii--) {
-        // Never sit in a hard loop inserting things into the database for more than 250ms.
-        // This ensures we don't starve another thread waiting for a database connection
-        if (((clock() - lastSleepClock) * 4) / CLOCKS_PER_SEC > 1) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-            lastSleepClock = clock();
-        }
+        yieldToOtherWriters();
         
         IMAPMessage * remoteMsg = (IMAPMessage *)(remote->objectAtIndex(ii));
         uint32_t remoteUID = remoteMsg->uid();
@@ -1317,7 +1387,9 @@ SyncWorker::UIDRangeSyncResult SyncWorker::syncFolderUIDRange(Folder & folder, R
         if (err != ErrorNone) {
             throw SyncException(err, "syncFolderUIDRange - fetchMessagesByUID (heavy)");
         }
+        lastSleep = std::chrono::steady_clock::now();
         for (int ii = ((int)remote->count()) - 1; ii >= 0; ii--) {
+            yieldToOtherWriters();
             IMAPMessage * remoteMsg = (IMAPMessage *)(remote->objectAtIndex(ii));
             auto local = processor->insertFallbackToUpdateMessage(remoteMsg, folder, syncDataTimestamp);
             if (syncedMessages != nullptr) {
@@ -1468,23 +1540,49 @@ void SyncWorker::deleteVanishedUIDs(Folder & folder, IndexSet * vanished, const 
     }
 }
 
+/*
+ Drops the bodies fetched more than 14 days ago of messages older than the body sync window,
+ and the attachment files written with them: MailProcessor::retrievedMessageBody writes both,
+ and a search's candidate fetch can write tens of megabytes of files per search. The 14 days
+ keep a body the user is viewing or could still want. A dropped body is fetched again, files
+ included, when the client asks for it; its text stays in ThreadSearch so search still finds it.
+ */
 void SyncWorker::cleanMessageCache(Folder & folder) {
     logger->info("Cleaning local cache and updating stats");
-    
-    // delete bodies we no longer want. Note: you can't do INNER JOINs within a DELETE
-    // note: we only delete messages fetchedd more than 14 days ago to avoid deleting
-    // old messages you're actively viewing / could still want
-    SQLite::Statement purge(store->db(),
-        "DELETE FROM MessageBody WHERE MessageBody.fetchedAt < datetime('now', '-14 days') AND MessageBody.id IN ("
-        "SELECT Message.id FROM MessageFolder INNER JOIN Message ON Message.id = MessageFolder.messageId "
-        "WHERE MessageFolder.accountId = ? AND MessageFolder.folderId = ? AND MessageFolder.remoteUID > 0 "
-        "AND Message.draft = 0 AND Message.date < ?)");
-    purge.bind(1, folder.accountId());
-    purge.bind(2, folder.id());
-    purge.bind(3, (double)(time(0) - maxAgeForBodySync(folder)));
-    int purged = purge.exec();
+
+    SQLite::Statement expired(store->db(),
+        "SELECT Message.id, Message.data FROM Message INNER JOIN MessageBody ON MessageBody.id = Message.id "
+        "WHERE MessageBody.fetchedAt < datetime('now', '-14 days') AND Message.draft = 0 AND Message.date < ? "
+        "AND Message.id IN (SELECT messageId FROM MessageFolder WHERE accountId = ? AND folderId = ? AND remoteUID > 0)");
+    expired.bind(1, (double)(time(0) - maxAgeForBodySync(folder)));
+    expired.bind(2, folder.accountId());
+    expired.bind(3, folder.id());
+    vector<string> ids;
+    vector<string> fileIds;
+    while (expired.executeStep()) {
+        ids.push_back(expired.getColumn(0).getString());
+        for (const auto & file : json::parse(expired.getColumn(1).getString()).value("files", json::array())) {
+            fileIds.push_back(file["id"].get<string>());
+        }
+    }
+    int purged = 0;
+    for (size_t start = 0; start < ids.size(); start += 500) {
+        size_t end = min(start + 500, ids.size());
+        SQLite::Statement purge(store->db(), "DELETE FROM MessageBody WHERE id IN (" + MailUtils::qmarks(end - start) + ")");
+        for (size_t i = start; i < end; i++) {
+            purge.bind((int)(1 + i - start), ids[i]);
+        }
+        purged += purge.exec();
+    }
+    // Files go after their bodies: a body left without its files is never repaired, while files
+    // left without a body are written again when the body is fetched.
+    const string root = MailUtils::filesRootPath();
+    for (const string & fileId : fileIds) {
+        std::error_code ec;
+        // u8path: the config path is UTF-8, which a plain path treats as the ANSI code page on Windows.
+        std::filesystem::remove_all(std::filesystem::u8path(MailUtils::directoryForFile(root, fileId)), ec);
+    }
     logger->info("-- {} message bodies deleted from local cache.", purged);
-    // TODO BG: Remove them from the search index and remove attachments
 
     // update messages body stats
     folder.localStatus()[LS_BODIES_PRESENT] = countBodiesDownloaded(folder);
@@ -1622,16 +1720,52 @@ bool SyncWorker::syncMessageBodies(Folder & folder, IMAPFolderStatus & remoteSta
         ls[LS_BODIES_PRESENT] = 0;
     }
     
-    for (auto result : results) {
+    SQLite::Statement markAttempted(store->db(), "UPDATE MessageBody SET fetchedAt = datetime('now') WHERE id = ? AND value IS NULL");
+    for (size_t ii = 0; ii < results.size(); ii++) {
         // increment local sync state - it's fine if this sometimes fails to save,
         // we recompute the value via COUNT(*) during cleanup
         ls[LS_BODIES_PRESENT] = ls[LS_BODIES_PRESENT].get<long long>() + 1;
 
+        // The stamp marks the reservation attempted, so releaseUnattemptedBodyFetches keeps it.
+        markAttempted.bind(1, results[ii]->id());
+        markAttempted.exec();
+        markAttempted.reset();
+
         // attempt to fetch the message body from the copy in this folder
-        syncMessageBody(result.get(), &folder);
+        try {
+            syncMessageBody(results[ii].get(), &folder);
+        } catch (...) {
+            // An error (typically the connection dropping) ends the batch. The reservations
+            // not yet attempted are released so a later pass fetches them.
+            size_t remaining = results.size() - ii - 1;
+            if (remaining > 0) {
+                SQLite::Statement release(store->db(), "DELETE FROM MessageBody WHERE value IS NULL AND id IN (" + MailUtils::qmarks(remaining) + ")");
+                int jj = 1;
+                for (size_t kk = ii + 1; kk < results.size(); kk++) {
+                    release.bind(jj++, results[kk]->id());
+                }
+                release.exec();
+                logger->info("- Released {} body fetches after an error.", remaining);
+            }
+            throw;
+        }
     }
     
     return results.size() > 0;
+}
+
+/*
+ Releases the body reservations a previous run made and never attempted, because the process
+ was stopped mid-batch: the client quits mailsync with SIGTERM. Call it before either worker
+ fetches bodies.
+ */
+void SyncWorker::releaseUnattemptedBodyFetches() {
+    SQLite::Statement release(store->db(), "DELETE FROM MessageBody WHERE value IS NULL AND fetchedAt IS NULL AND id IN (SELECT id FROM Message WHERE accountId = ?)");
+    release.bind(1, account->id());
+    int released = release.exec();
+    if (released > 0) {
+        logger->info("Released {} body fetches left reserved by the previous run.", released);
+    }
 }
 
 /*

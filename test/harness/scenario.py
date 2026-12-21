@@ -15,18 +15,27 @@ runs against it, and what must be true afterwards. See test/README.md for the vo
       db_matches_server: {}
       stable: {passes: 1}
 """
+import email
+import email.utils
+import hashlib
 import json
 import os
+import random
 import re
 import shutil
 import socket
 import sqlite3
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
+from urllib.parse import unquote
 
 import yaml
+from datetime import datetime, timedelta
+
+from fakedav import event_ics, vcard
 
 from . import db as dbmod
 from . import invariants
@@ -69,7 +78,8 @@ class ServerSpec:
 
     @property
     def id(self) -> str:
-        return f"{self.kind}:{self.profile}"
+        dav = f"+dav:{self.options['dav']}" if self.options.get("dav") else ""
+        return f"{self.kind}:{self.profile}{dav}"
 
 
 def load_scenario(path: Path) -> dict:
@@ -123,13 +133,14 @@ class ScenarioRun:
         self.spec = spec
         self.binary = binary            # the build under test (--mailsync / MAILSYNC_BIN / auto)
         self.keep = keep or bool(os.environ.get("HARNESS_KEEP"))
-        self.name = f"{scenario['name']}-{spec.kind}-{spec.profile}".replace("/", "_")
+        self.name = f"{scenario['name']}-{spec.id}".replace("/", "_").replace(":", "-")
         self.work = RUNS_DIR / self.name
         self.server: Optional[Server] = None
         self.ms: Optional[MailsyncProcess] = None
         self.earlier_deltas: list = []  # deltas from engine processes a `restart` stopped
         self.msg_counter = 1
         self.labels: dict = {}          # step labels -> values (task ids, snapshots)
+        self.queued_tasks: dict = {}    # task id -> the task as queued
         self.snapshots: dict = {}
         self.ignore_busy = (scenario.get("quiescence") or {}).get("ignore_busy", [])
         self.report: list = []          # human-readable trail of what happened
@@ -179,6 +190,23 @@ class ScenarioRun:
                 f"behaviour on the hostname). Add `127.0.0.1 {host}` to /etc/hosts to enable it."
             )
 
+    def _check_sasl_plugins(self):
+        """libetpan authenticates SMTP through Cyrus SASL, which loads PLAIN/LOGIN from plugin
+        files (libsasl2-modules on Debian/Ubuntu). Without them the engine never sends AUTH and
+        every send fails with "ErrorAuthentication LibEtPan code: 296", which reads like a
+        credentials or TLS problem rather than a missing package."""
+        if not sys.platform.startswith("linux") or "SendDraftTask" not in json.dumps(self.sc.get("steps") or []):
+            return
+        dirs = [Path(d) for d in os.environ.get("SASL_PATH", "").split(":") if d]
+        dirs += [Path("/usr/lib/sasl2"), Path("/usr/lib64/sasl2"), Path("/usr/local/lib/sasl2")]
+        dirs += list(Path("/usr/lib").glob("*/sasl2"))
+        if not any(next(d.glob(f"lib{mech}.so*"), None) for d in dirs for mech in ("plain", "login")):
+            raise ScenarioFailure(
+                "no Cyrus SASL PLAIN/LOGIN plugin found (searched SASL_PATH and /usr/lib*/sasl2), so "
+                "the engine cannot AUTH to SMTP and every send fails with ErrorAuthentication. "
+                "Install libsasl2-modules (apt) or cyrus-sasl-plain (dnf)."
+            )
+
     def _initial_binary(self) -> Optional[Path]:
         """A scenario may start on another build (`binary: ab/mailsync-0df7864`, relative to
         test/) and `restart` onto the build under test, which is how a database written by
@@ -200,6 +228,7 @@ class ScenarioRun:
 
     def setup(self):
         self._check_host_alias()
+        self._check_sasl_plugins()
         if self.work.exists():
             shutil.rmtree(self.work)
         self.work.mkdir(parents=True)
@@ -219,6 +248,9 @@ class ScenarioRun:
             if mspec.get("duplicate_of"):
                 d = mspec["duplicate_of"]
                 self.server.duplicate(d["mailbox"], parse_uids(d["uids"]), name)
+        for kind, key in (("calendar", "calendars"), ("address_book", "address_books")):
+            for slug, collection in (self.sc.get(key) or {}).items():
+                self._dav().store.add(kind, slug, collection or {})
         for step in self.sc.get("setup") or []:
             self.run_step(step, allow_client=False)
         kw = self.server.account_kwargs()
@@ -228,11 +260,14 @@ class ScenarioRun:
             kw.update(self.sc["account"])
         account = account_json(**kw)
         self.ms = MailsyncProcess(account, self.work, binary=self._initial_binary(), verbose=True, env=self._engine_env())
+        self.ms.note = self._note
 
     def _engine_env(self) -> dict:
         """A scenario's top-level `env:` is added to the engine's environment, for the knobs the
         engine reads from it (e.g. ORPHAN_SWEEP_MAX_WAIT)."""
-        return {k: str(v) for k, v in (self.sc.get("env") or {}).items()}
+        env = self.server.engine_env() if self.server else {}
+        env.update({k: str(v) for k, v in (self.sc.get("env") or {}).items()})
+        return env
 
     def teardown(self):
         if self.ms:
@@ -243,6 +278,8 @@ class ScenarioRun:
             if hasattr(self.server, "detach_smtp"):
                 self.server.detach_smtp()
         if self.work.exists():
+            if getattr(self.server, "dav", None):
+                (self.work / "dav.log").write_text(self.server.dav.transcript())
             (self.work / "report.txt").write_text("\n".join(self.report) + "\n")
         if not self.keep and not self.failures and not self.xfails and self.work.exists():
             shutil.rmtree(self.work, ignore_errors=True)
@@ -287,8 +324,23 @@ class ScenarioRun:
                 self._note(self.ms.describe())
             self.failures.append(f"{type(e).__name__}: {e}")
         finally:
+            self.failures += self._dav_problems()
             self.teardown()
         return self.failures
+
+    def _dav_problems(self) -> list:
+        """Checked after every scenario with a DAV server, like the invariants: the engine never
+        makes a DAV request in cleartext, where its Authorization header would be readable."""
+        dav = getattr(self.server, "dav", None)
+        if dav is None:
+            return []
+        cleartext = [r for r in dav.requests if r.scheme == "http"]
+        problems = [f"{len(cleartext)} cleartext DAV requests, {sum(r.authorized for r in cleartext)} with the "
+                    f"password: {[str(r) for r in cleartext]}"] if cleartext else []
+        if self.failures and dav.tls_failures:
+            problems.append(f"TLS handshakes failed ({dav.tls_failures[0]}): the engine does not trust the test CA. "
+                            "macOS ignores harness/tls's preload for a binary signed with the hardened runtime.")
+        return problems
 
     def run_step(self, step, allow_client: bool = True):
         if isinstance(step, str):
@@ -336,16 +388,27 @@ class ScenarioRun:
         if "quiescent" in arg:
             self.ms.wait_quiescent(timeout=float(arg.get("timeout", 180)), settle=float(arg.get("settle", 2.0)),
                                    ignore_busy=self.ignore_busy)
-        if "log" in arg:
+        if "log" in arg and "count" in arg:
+            # The nth match, for a line the engine logs again on each pass (an idle disconnect).
+            n = int(arg["count"])
+            self.ms.wait_for(lambda: len(self.ms.grep(arg["log"])) >= n, float(arg.get("timeout", 60)),
+                             f"{n} log lines /{arg['log']}/")
+        elif "log" in arg:
             self.ms.wait_for_log(arg["log"], timeout=float(arg.get("timeout", 60)))
         if "counts" in arg:
             self.ms.wait_for(lambda: not self.expect_counts(arg["counts"]), float(arg.get("timeout", 60)),
                              f"placement counts {arg['counts']}")
+        if "expect" in arg:
+            self.ms.wait_for(lambda: not self._problems_with(arg["expect"]), float(arg.get("timeout", 60)),
+                             f"expectations {json.dumps(arg['expect'])}")
         if "task" in arg:
             task_id = self.labels[arg["task"]]
             self._wait_task(task_id, float(arg.get("timeout", 60)))
         if "idle" in arg and self.spec.kind == "fake":
             self.server.imap.wait_for_idle(float(arg.get("timeout", 60)))
+
+    def _problems_with(self, expect: dict) -> list:
+        return [p for key, arg in expect.items() for p in getattr(self, f"expect_{key}")(arg)]
 
     def _wait_task(self, task_id: str, timeout: float):
         def done():
@@ -383,6 +446,7 @@ class ScenarioRun:
         # started on. Relative paths resolve against test/, like the top-level `binary:`.
         binary = self._binary_path(arg["binary"]) if arg.get("binary") else self.binary
         self.ms = MailsyncProcess(account, self.work, binary=binary, verbose=True, env=self._engine_env())
+        self.ms.note = self._note
         self.ms.start()
         self._note(f"mailsync {self.ms.binary.resolve().name} restarted; migrate said: {self.ms.migrate_output}")
         if arg.get("wait", True):
@@ -478,8 +542,14 @@ class ScenarioRun:
                 self._note(f"hook {hook} {spec or ''} fired on session {session.sid} "
                            f"({'foreground' if session.has_idled else 'background'}, {session.selected} selected): "
                            f"server.{op} {json.dumps(arg)}")
-                if op == "reject":
-                    session.reject_next = (arg.get("code"), arg.get("text", "Command failed."))
+                if op == "reject":   # `close: true` ends the session after the NO, as a server does after a rejected login
+                    session.reject_next = (arg.get("code"), arg.get("text", "Command failed."), bool(arg.get("close")))
+                elif op == "desync":
+                    session.desynced = True
+                elif op == "garble":
+                    session.garble_next = True
+                elif op == "drop_connection":   # this connection only, closed before it answers
+                    self.server.drop_session(session)
                 else:
                     self._server_op(op, arg)
                 if delay:
@@ -518,16 +588,76 @@ class ScenarioRun:
             s.set_uidnext(arg["mailbox"], int(arg["value"]))
         elif op == "drop_connections":
             s.drop_connections()
+        elif op == "drop_connection":
+            s.drop_connections()  # without a hook (or off the fake) there is no one connection to pick
+        elif op == "index":
+            s.index()
         elif op == "pause":
             pass  # with `at` + `delay`: holds one reply without changing the server
         elif op == "reject":
             pass  # only meaningful with `at` on the fake, which answers the hooked command NO
+        elif op == "clear_hooks":
+            s.clear_hooks()
+        elif op == "desync":
+            pass  # only meaningful with `at` on the fake: that session answers every further command BAD
         elif op == "smtp_hold":
             self._smtp().hold()
         elif op == "smtp_release":
             self._note(f"released {self._smtp().release()} held SMTP deliveries")
+        elif op == "graph_calendars":
+            self._graph().set_calendars(arg["calendars"])
+        elif op == "graph_failures":
+            self._graph().set_failures(arg["failures"])
+        elif op == "graph_events":
+            self._graph().set_events(arg["calendar"], arg["events"])
+        elif op == "graph_events_delay":
+            self._graph().events_delay = float(arg["seconds"])
+        elif op == "graph_contact":   # {contact: Graph fields, with `id` to change one} - another client's edit
+            self._graph().contacts.put(arg["contact"])
+        elif op == "graph_contact_delete":
+            self._graph().contacts.delete(arg["id"])
+        elif op == "graph_contact_folders":
+            self._graph().contacts.set_folders(arg["folders"])
+        elif op == "graph_contacts_page_delay":
+            self._graph().contacts_page_delay = float(arg["seconds"])
+        elif op == "graph_contacts_expire_delta":
+            self._graph().contacts.expire_delta_links()
+        elif op.startswith("dav_"):
+            self._dav_op(op[len("dav_"):], arg)
         else:
             raise ScenarioFailure(f"unknown server op {op!r}")
+
+    def _dav(self):
+        dav = getattr(self.server, "dav", None)
+        if dav is None:
+            raise ScenarioFailure("this scenario needs a DAV server: add `dav: radicale` to the server entry")
+        return dav
+
+    def _dav_op(self, op: str, arg: dict):
+        """What another client, or the server's administrator, does to a calendar or address book."""
+        store = self._dav().store
+        with store.lock:
+            if op == "put":   # {collection, resource, data: text, or the arguments of event_ics / vcard}
+                collection = store.collections[arg["collection"]]
+                build = event_ics if collection.kind == "calendar" else vcard
+                data = arg["data"]
+                collection.put(arg["resource"], data if isinstance(data, str) else build(**data))
+            elif op == "delete":
+                store.collections[arg["collection"]].delete(arg["resource"])
+            elif op == "create_calendar":
+                store.add("calendar", arg["collection"], {k: v for k, v in arg.items() if k != "collection"})
+            elif op == "delete_collection":
+                store.remove(arg["collection"])
+            elif op == "expire_sync_tokens":
+                store.collections[arg["collection"]].expire_tokens()
+            else:
+                raise ScenarioFailure(f"unknown server op 'dav_{op}'")
+
+    def _graph(self):
+        graph = getattr(self.server, "graph", None)
+        if graph is None:
+            raise ScenarioFailure("this step needs Graph: add `graph: true` to the server entry")
+        return graph
 
     def _smtp(self):
         smtp = getattr(self.server, "smtp", None)
@@ -535,9 +665,57 @@ class ScenarioRun:
             raise ScenarioFailure("this step needs SMTP: add `smtp: true` to the server entry")
         return smtp
 
+    def _event_json(self, key: str, replacements: list) -> dict:
+        """The Event row `<icsuid>|<recurrenceId>`, its ICS with each [from, to] replaced once,
+        as the client edits the stored copy."""
+        with self.ms.db() as c:
+            rows = [json.loads(r[0]) for r in c.execute("SELECT data FROM Event").fetchall()]
+        by_key = {f"{r.get('icsuid')}|{r.get('rid', '')}": r for r in rows}
+        if key not in by_key:
+            raise ScenarioFailure(f"no Event row {key}; rows: {sorted(by_key)}")
+        return self._edited_event(by_key[key], replacements, f"event {key}'s")
+
+    def _edited_event(self, event: dict, replacements: list, whose: str) -> dict:
+        for old, new in replacements:
+            if event["ics"].count(old) != 1:
+                raise ScenarioFailure(f"{old!r} is in {whose} ICS {event['ics'].count(old)} times, not once")
+            event["ics"] = event["ics"].replace(old, new)
+        return event
+
+    def _graph_contact_json(self, graph_id: str, info_set: dict) -> dict:
+        """The Contact row Graph id `graph_id` is stored in, as the client sends it: `info_set`
+        replaces fields of its info (null drops one), and its name and email follow, as the client's
+        editor sets them."""
+        with self.ms.db() as c:
+            row = dbmod.graph_contact(c, graph_id)
+        if row is None:
+            raise ScenarioFailure(f"no Contact row for Graph contact {graph_id!r}")
+        contact = row["json"]
+        for name, value in info_set.items():
+            if value is None:
+                contact["info"].pop(name, None)
+            else:
+                contact["info"][name] = value
+        if "displayName" in info_set:
+            contact["name"] = info_set["displayName"] or ""
+        if "emailAddresses" in info_set:
+            contact["email"] = ((info_set["emailAddresses"] or [{}])[0]).get("address", "")
+        return contact
+
+    def _calendar_json(self, name: str) -> dict:
+        with self.ms.db() as c:
+            rows = [json.loads(r[0]) for r in c.execute("SELECT data FROM Calendar").fetchall()]
+        row = next((r for r in rows if r.get("name") == name), None)
+        if row is None:
+            raise ScenarioFailure(f"no calendar named {name!r}")
+        return row
+
     def _client_step(self, op: str, arg: dict):
         if op == "wake":
             self.ms.wake()
+            return
+        if op == "sync_calendar":
+            self.ms.sync_calendar()
             return
         if op == "task":
             task = dict(arg)
@@ -549,6 +727,25 @@ class ScenarioRun:
                 task["path"] = self._folder_json(task["path"])["path"]
             if isinstance(task.get("folder"), str):
                 task["folder"] = self._folder_json(task["folder"])
+            if "event_of" in task:   # "<icsuid>|<recurrenceId>": that row as the client sends it, its ICS edited
+                task["event"] = self._event_json(task.pop("event_of"), task.pop("ics_replace", []))
+                task.setdefault("calendarId", task["event"]["cid"])
+            if "event_like" in task:   # the event an earlier task sent, its ICS edited, as Undo sends its snapshot
+                earlier = self.queued_tasks[self.labels[task.pop("event_like")]]
+                task["event"] = self._edited_event(dict(earlier["event"]), task.pop("ics_replace", []), "the earlier task's")
+                task.setdefault("calendarId", earlier["calendarId"])
+            if "calendar_of" in task:   # a new event on the calendar with this name
+                calendar = self._calendar_json(task.pop("calendar_of"))
+                task["calendarId"] = calendar["id"]
+                task["event"] = {"__cls": "Event", "aid": self.ms.account["id"], "cid": calendar["id"], **task.get("event", {})}
+            if "contact_of" in task:   # that Graph contact's row as the client sends it, `info_set` fields changed
+                task["contact"] = self._graph_contact_json(task.pop("contact_of"), task.pop("info_set", {}))
+            if "contacts_of" in task:   # DestroyContactTask's rows
+                task["contacts"] = [self._graph_contact_json(graph_id, {}) for graph_id in task.pop("contacts_of")]
+            if isinstance(task.get("contact"), dict) and "id" not in task["contact"]:   # a new contact
+                task["contact"] = {"__cls": "Contact", "aid": self.ms.account["id"], "v": 0, **task["contact"]}
+            if "events_of" in task:   # DestroyEventTask's rows
+                task["events"] = [self._event_json(key, []) for key in task.pop("events_of")]
             if "sourceFolders" in task:   # the perspective's folders, as paths -> sourceFolderIds
                 task["sourceFolderIds"] = [self._folder_json(p)["id"] for p in task.pop("sourceFolders")]
             for key in ("labelsToAdd", "labelsToRemove"):
@@ -561,7 +758,9 @@ class ScenarioRun:
                 draft.setdefault("v", 0)
                 draft.setdefault("date", int(time.time()))
                 draft.setdefault("__cls", "Message")
+                draft["files"] = [self._attachment_file(f) for f in draft.get("files") or []]
             task_id = self.ms.queue_task(task)
+            self.queued_tasks[task_id] = task
             self._note(f"queued {task['__cls']} as {task_id}")
             return task_id
         if op == "undo_task":
@@ -569,7 +768,79 @@ class ScenarioRun:
         if op == "need_bodies":
             self.ms.need_bodies(self._resolve_messages(arg["messages"]))
             return
+        if op == "search":
+            return self._search(arg)
+        if op == "search_cancel":   # {of: label} or {searchId: id}
+            search_id = self.labels[arg["of"]] if "of" in arg else arg["searchId"]
+            self.ms.send({"type": "search-remote-cancel", "searchId": search_id})
+            return None
+        if op == "search_without_id":
+            self.ms.send({"type": "search-remote", "criteria": ["all"]})
+            return None
+        if op == "send":   # a packet exactly as given, for requests the client would never form
+            self.ms.send(dict(arg))
+            return None
         raise ScenarioFailure(f"unknown client op {op!r}")
+
+    def _search(self, arg: dict) -> str:
+        """`search-remote` on stdin, as the client sends it for a submitted query: `criteria`
+        and `gmailRaw` pass through, `folders` (scenario paths) become `folderIds`. Waits for
+        the final ProcessSearchResult unless `wait: false`; returns the search id for `expect: search`."""
+        search_id = f"search-{int(time.time() * 1000)}-{len(self.labels)}"
+        packet = {"type": "search-remote", "searchId": search_id}
+        for key in ("criteria", "gmailRaw", "limit", "fetchLimit"):
+            if key in arg:
+                packet[key] = arg[key]
+        for key in ("criteria", "gmailRaw"):
+            if key in packet:
+                packet[key] = self._resolve_search_dates(packet[key])
+        if "folders" in arg:
+            packet["folderIds"] = [self._folder_json(p)["id"] for p in arg["folders"]]
+        self.ms.send(packet)
+        if arg.get("wait", True):
+            self.ms.wait_for(lambda: self._search_result(search_id) is not None,
+                             float(arg.get("timeout", 60)), f"search {search_id} to finish")
+        return search_id
+
+    def _resolve_search_dates(self, criteria):
+        """`@today`, `@today-3`, `@today+1` -> YYYY-MM-DD in the engine's local zone, because a
+        server stamps APPENDed mail with the time it arrived; `@repeat:a:1025` -> "aaa..."."""
+        if isinstance(criteria, list):
+            return [self._resolve_search_dates(c) for c in criteria]
+        if isinstance(criteria, str) and criteria.startswith("@repeat:"):   # @repeat:<text>:<count>
+            _, text, count = criteria.split(":")
+            return text * int(count)
+        m = re.match(r"^@today([+-]\d+)?$", criteria) if isinstance(criteria, str) else None
+        if not m:
+            return criteria
+        return (datetime.now() + timedelta(days=int(m.group(1) or 0))).strftime("%Y-%m-%d")
+
+    def _search_result(self, search_id: str, done: bool = True):
+        """The last ProcessSearchResult the engine emitted for this search (the final one when `done`)."""
+        found = [m for d in self.ms.deltas("ProcessSearchResult") for m in d.models
+                 if m.get("id") == search_id and (m.get("done") or not done)]
+        return found[-1] if found else None
+
+    def _attachment_file(self, spec: dict) -> dict:
+        """A draft attachment given as {filename, bytes, localFilename?, contentType?, contentId?}:
+        write that many pseudo-random bytes in the file's directory under `localFilename` (the
+        name the client records for what it wrote), or `filename` without one, and return the
+        File JSON the client would send."""
+        if "bytes" not in spec:
+            return spec
+        file_id = spec.get("id") or hashlib.sha1(spec["filename"].encode()).hexdigest()[:24]
+        folder = self.ms.config_dir / "files" / file_id[0:2] / file_id[2:4] / file_id
+        folder.mkdir(parents=True, exist_ok=True)
+        data = random.Random(file_id).randbytes(int(spec["bytes"]))
+        (folder / spec.get("localFilename", spec["filename"])).write_bytes(data)
+        out = {"id": file_id, "__cls": "File", "aid": self.ms.account["id"], "v": 0,
+               "filename": spec["filename"], "size": len(data),
+               "contentType": spec.get("contentType", "application/octet-stream")}
+        if "localFilename" in spec:
+            out["localFilename"] = spec["localFilename"]
+        if spec.get("contentId"):
+            out["contentId"] = spec["contentId"]
+        return out
 
     def _undo_task(self, arg: dict):
         """{of: label}: queue the undo of a completed task the way UndoRedoStore does
@@ -737,6 +1008,20 @@ class ScenarioRun:
     def expect_log_present(self, patterns) -> list:
         return [f"log does not contain /{p}/" for p in patterns if not self.ms.grep(p)]
 
+    def expect_log_order(self, patterns) -> list:
+        """[regex, ...]: a line matching each pattern, each after the line the one before matched,
+        e.g. the order of the commands a loop sends."""
+        lines = [l.msg for l in self.ms.log()]
+        i = 0
+        for n, pattern in enumerate(patterns):
+            rx = re.compile(pattern)
+            while i < len(lines) and not rx.search(lines[i]):
+                i += 1
+            if i == len(lines):
+                return [f"log order: no /{pattern}/ after /{patterns[n - 1]}/" if n else f"log order: no /{pattern}/"]
+            i += 1
+        return []
+
     def expect_log_count(self, arg: dict) -> list:
         """{regex: n} or {regex: {min: a, max: b}}: how many log lines match, which bounds a
         loop the engine is meant to take a known number of times (e.g. a draining backlog)."""
@@ -769,14 +1054,21 @@ class ScenarioRun:
                 out.append(f"folder {path} missing")
                 continue
             for k, v in wanted.items():
-                if ls.get(k) != v:
+                if isinstance(v, dict):
+                    # {min: a, max: b}: a bound, for values the server picks (HIGHESTMODSEQ)
+                    got = ls.get(k)
+                    lo, hi = v.get("min"), v.get("max")
+                    if not isinstance(got, (int, float)) or (lo is not None and got < lo) or (hi is not None and got > hi):
+                        out.append(f"{path}.localStatus.{k} = {got!r}, expected {v!r}")
+                elif ls.get(k) != v:
                     out.append(f"{path}.localStatus.{k} = {ls.get(k)!r}, expected {v!r}")
         return out
 
     def expect_folder_roles(self, arg: dict) -> list:
-        folders = self._named(self.ms.db_folders())
-        return [f"folder {path} has role {folders.get(path, {}).get('role')!r}, expected {role!r}"
-                for path, role in arg.items() if folders.get(path, {}).get("role") != role]
+        """{mailbox: role}: the role of that Folder or Label; "" for none, null for no row."""
+        roles = self._named(self.ms.db_roles())
+        return [f"folder {path} has role {roles.get(path)!r}, expected {role!r}"
+                for path, role in arg.items() if roles.get(path) != role]
 
     def expect_server_counts(self, arg: dict) -> list:
         truth = self.server.truth()
@@ -789,10 +1081,12 @@ class ScenarioRun:
                 if sorted(truth.get(mb, {})) != sorted(uids)]
 
     def expect_server_has(self, arg: dict) -> list:
-        """{mailbox: [Message-ID | {message_id, flags}]}: each message is in that mailbox on
-        the server, whatever the engine believes - what proves a task moved the message it was
+        """{mailbox: [Message-ID | {message_id, flags, labels}]}: each message is in that mailbox
+        on the server, whatever the engine believes - what proves a task moved the message it was
         asked to. With `flags`, some copy there carries exactly those tracked flags, which is
-        what tells a message's copies apart when they differ only in unread or starred."""
+        what tells a message's copies apart when they differ only in unread or starred. With
+        `labels` (Gmail), some copy carries at least those X-GM-LABELS, which is how to tell a
+        message is in a label hidden from IMAP."""
         truth = self.server.truth()
         problems = []
         for mb, wanted in arg.items():
@@ -805,7 +1099,82 @@ class ScenarioRun:
                 elif isinstance(want, dict) and "flags" in want and set(want["flags"]) not in copies:
                     problems.append(f"server has {mid} in {mb} with flags {[sorted(c) for c in copies]}, "
                                     f"expected {sorted(want['flags'])}")
+                elif isinstance(want, dict) and "labels" in want:
+                    labelled = [set(v.get("labels", ())) for v in held if v["message_id"] == mid]
+                    if not any(set(want["labels"]) <= l for l in labelled):
+                        problems.append(f"server has {mid} in {mb} with labels {[sorted(l) for l in labelled]}, "
+                                        f"expected {sorted(want['labels'])}")
         return problems
+
+    def expect_bodies(self, arg: dict) -> list:
+        """{mailbox: {Message-ID: {contains: [...], lacks: [...]}}}: every server copy of that
+        message in that mailbox, and the body the engine stored for it, contain and lack those
+        strings - what tells the sender's copy of a tracked message from the recipients' (fake
+        servers only)."""
+        store = getattr(self.server, "store", None)
+        if store is None:
+            return ["bodies needs a fake server"]
+        out = []
+        for mb, messages in arg.items():
+            box = store.get(mb)
+            for mid, want in messages.items():
+                mid = normalize_message_id(mid)
+                copies = [m for m in (box.messages if box else []) if normalize_message_id(m.message_id) == mid]
+                if not copies:
+                    out.append(f"server has no {mid} in {mb}")
+                with self.ms.db() as c:
+                    row = c.execute("SELECT b.value FROM Message m JOIN MessageBody b ON b.id = m.id "
+                                    "WHERE m.headerMessageId = ?", (mid,)).fetchone()
+                if row is None:
+                    out.append(f"no stored body for {mid}")
+                texts = [(f"{mb} UID {m.uid}", m.raw.decode("utf-8", "replace")) for m in copies]
+                texts += [("stored body", row[0] or "")] if row else []
+                for where, text in texts:
+                    out += [f"{mid} {where} lacks {s!r}" for s in want.get("contains", []) if s not in text]
+                    out += [f"{mid} {where} contains {s!r}" for s in want.get("lacks", []) if s in text]
+        return out
+
+    def expect_files(self, arg: dict) -> list:
+        """{mailbox: {uid: bool}}: whether every attachment file of that message is on disk, in
+        the files/<id[0:2]>/<id[2:4]>/<id>/ directory MailUtils::pathForFile writes and the
+        client's AttachmentStore reads."""
+        out = []
+        for mb, wanted in arg.items():
+            uids = list(wanted)
+            for uid, mid in zip(uids, self._resolve_messages({"mailbox": mb, "uids": uids})):
+                with self.ms.db() as c:
+                    files = json.loads(c.execute("SELECT data FROM Message WHERE id = ?", (mid,)).fetchone()["data"]).get("files") or []
+                if not files:
+                    out.append(f"{mb} UID {uid} has no attachment to check")
+                for f in files:
+                    fid = f["id"].lower()   # pathForFile lowercases the id
+                    folder = self.ms.config_dir / "files" / fid[0:2] / fid[2:4] / fid
+                    present = folder.is_dir() and any(folder.iterdir())
+                    if present != bool(wanted[uid]):
+                        out.append(f"{mb} UID {uid} {f['filename']}: {'present' if present else 'missing'}, "
+                                   f"expected {'present' if wanted[uid] else 'missing'}")
+        return out
+
+    def expect_unfetched_bodies(self, arg: dict) -> list:
+        """{max: n}: at most n messages hold the empty MessageBody row that reserves a body
+        fetch (SyncWorker::syncMessageBodies). A row left behind is never fetched again
+        unless the client asks for that body."""
+        with self.ms.db() as c:
+            found = c.execute("SELECT COUNT(*) FROM MessageBody WHERE value IS NULL").fetchone()[0]
+        return [f"{found} unfetched bodies, expected at most {arg['max']}"] if found > arg["max"] else []
+
+    def expect_local_search(self, arg: dict) -> list:
+        """{FTS5 query: [thread subjects]}: the threads a local search finds, matched against
+        ThreadSearch as the client's search-query-backend-local does."""
+        out = []
+        with self.ms.db() as c:
+            for query, want in arg.items():
+                found = sorted(r[0] for r in c.execute(
+                    "SELECT Thread.subject FROM ThreadSearch JOIN Thread ON Thread.id = ThreadSearch.content_id "
+                    "WHERE ThreadSearch MATCH ?", (query,)))
+                if found != sorted(want):
+                    out.append(f"local search {query!r} found {found}, expected {sorted(want)}")
+        return out
 
     def expect_unchanged_since(self, arg) -> list:
         name = arg if isinstance(arg, str) else arg["snapshot"]
@@ -815,7 +1184,8 @@ class ScenarioRun:
         return [f"placements changed since snapshot {name}: " + "; ".join(changes[:6])] if changes else []
 
     def expect_smtp(self, arg: dict) -> list:
-        """What the fake SMTP server received: count, recipients, headers."""
+        """What the fake SMTP server received: count, recipients, headers, and `attachments`
+        ({filename: decoded size}, every MIME part that names a file)."""
         smtp = getattr(self.server, "smtp", None)
         if smtp is None:
             return ["scenario expects SMTP but the server has no SMTP endpoint"]
@@ -833,6 +1203,158 @@ class ScenarioRun:
             for h, v in (want.get("headers") or {}).items():
                 if m.header(h) != v:
                     out.append(f"SMTP message {i} header {h} = {m.header(h)!r}, expected {v!r}")
+            if "attachments" in want:
+                got = {}
+                for part in email.message_from_bytes(m.raw).walk():
+                    # Not get_filename(): it strips whitespace, which hides a trailing space the engine sent.
+                    raw = part.get_param("filename", None, "content-disposition") or part.get_param("name")
+                    if raw:
+                        got[email.utils.collapse_rfc2231_value(raw)] = len(part.get_payload(decode=True) or b"")
+                if got != want["attachments"]:
+                    out.append(f"SMTP message {i} attachments {got} != {want['attachments']}")
+        return out
+
+    def expect_graph(self, arg: dict) -> list:
+        """What the fake Graph server sent: `count`; per message `recipients` (To, Cc and the
+        draft's bccRecipients), `headers` (null for one that must be absent), `body_contains` /
+        `body_lacks` strings, `attachments` (file names, wherever they ended up) and `calendar`
+        (`method`, the text/calendar part's method parameter, and `ics_has`, lines its decoded
+        iCalendar holds); `drafts` unsent drafts left on the
+        server; `upload_sessions` attachments that went through an upload session;
+        `graph_mail_token_requests` / `graph_calendar_token_requests` refreshes that asked for
+        Graph mail / calendar scopes; `distinct_tokens` two path regexes whose requests used
+        different access tokens; `requests: {regex: n}` requests whose unescaped path matches;
+        `max_request_bytes` the largest request body the engine sent."""
+        graph = getattr(self.server, "graph", None)
+        if graph is None:
+            return ["scenario expects Graph but the server has no `graph: true`"]
+        out = []
+        sent = list(graph.sent)
+        if "count" in arg and len(sent) != arg["count"]:
+            out.append(f"expected {arg['count']} messages sent through Graph, got {len(sent)}")
+        for i, want in enumerate(arg.get("messages", [])):
+            if i >= len(sent):
+                out.append(f"Graph message {i} missing")
+                continue
+            m = sent[i]
+            if "recipients" in want and sorted(m.recipients()) != sorted(want["recipients"]):
+                out.append(f"Graph message {i} recipients {m.recipients()} != {want['recipients']}")
+            for h, v in (want.get("headers") or {}).items():
+                if m.header(h) != v:
+                    out.append(f"Graph message {i} header {h} = {m.header(h)!r}, expected {v!r}")
+            sent_mime = m.mime.decode("utf-8", "replace")
+            out += [f"Graph message {i} lacks {s!r}" for s in want.get("body_contains", []) if s not in sent_mime]
+            out += [f"Graph message {i} contains {s!r}" for s in want.get("body_lacks", []) if s in sent_mime]
+            if "attachments" in want and m.attachment_names() != sorted(want["attachments"]):
+                out.append(f"Graph message {i} attachments {m.attachment_names()} != {sorted(want['attachments'])}")
+            if "calendar" in want:
+                parts = [p for p in m.parsed.walk() if p.get_content_type() == "text/calendar"]
+                if len(parts) != 1:
+                    out.append(f"Graph message {i} has {len(parts)} text/calendar parts, expected 1")
+                else:
+                    if parts[0].get_param("method") != want["calendar"]["method"]:
+                        out.append(f"Graph message {i} calendar method {parts[0].get_param('method')!r}, "
+                                   f"expected {want['calendar']['method']!r}")
+                    lines = parts[0].get_payload(decode=True).decode("utf-8").split("\r\n")
+                    out += [f"Graph message {i}: no ICS line {line!r} in {lines}" for line in want["calendar"].get("ics_has", [])
+                            if line not in lines]
+        if "drafts" in arg and len(graph.drafts()) != arg["drafts"]:
+            out.append(f"expected {arg['drafts']} unsent Graph drafts, found {len(graph.drafts())}")
+        if "upload_sessions" in arg and len(graph.uploads) != arg["upload_sessions"]:
+            out.append(f"expected {arg['upload_sessions']} upload sessions, saw {len(graph.uploads)}")
+        if "graph_mail_token_requests" in arg:
+            got = sum(1 for scope in graph.token_scopes if "graph.microsoft.com/Mail." in scope)
+            if got != arg["graph_mail_token_requests"]:
+                out.append(f"expected {arg['graph_mail_token_requests']} Graph mail token requests, saw {got}")
+        if "graph_contact_token_requests" in arg:
+            got = sum(1 for scope in graph.token_scopes if "graph.microsoft.com/Contacts." in scope)
+            if got != arg["graph_contact_token_requests"]:
+                out.append(f"expected {arg['graph_contact_token_requests']} Graph contact token requests, saw {got}")
+        if "contact_writes" in arg:
+            # [[method, Graph id, [fields sent]], ...], in order: every contact POST, PATCH and DELETE
+            got = [[w["method"], w["id"], w["fields"]] for w in graph.contacts.writes]
+            want = [[w[0], w[1], sorted(w[2])] for w in arg["contact_writes"]]
+            if got != want:
+                out.append(f"Graph contact writes {got}, expected {want}")
+        for graph_id, want in (arg.get("contacts_on_server") or {}).items():
+            have = graph.contacts.contacts.get(graph_id)
+            if want is None:
+                if have is not None:
+                    out.append(f"Graph contact {graph_id} is still on the server")
+            elif have is None:
+                out.append(f"Graph contact {graph_id} is not on the server")
+            else:
+                out += [f"Graph contact {graph_id}: {k} {have.get(k)!r}, expected {v!r}" for k, v in want.items() if have.get(k) != v]
+        if "graph_calendar_token_requests" in arg:
+            got = sum(1 for scope in graph.token_scopes if "graph.microsoft.com/Calendars." in scope)
+            if got != arg["graph_calendar_token_requests"]:
+                out.append(f"expected {arg['graph_calendar_token_requests']} Graph calendar token requests, saw {got}")
+        if "created_subjects" in arg and graph.created_subjects != arg["created_subjects"]:
+            out.append(f"expected events created with subjects {arg['created_subjects']}, saw {graph.created_subjects}")
+        if "responses_sent" in arg and graph.responses_sent != arg["responses_sent"]:
+            out.append(f"expected {arg['responses_sent']} responses sent to organizers, saw {graph.responses_sent}")
+        if "event_writes" in arg:
+            # [[method, route regex, [fields sent]], ...], in order: every event POST, PATCH and DELETE
+            got = [[w["method"], w["route"], w["fields"]] for w in graph.event_writes]
+            want = arg["event_writes"]
+            if len(got) != len(want) or any(g[0] != w[0] or not re.search(w[1], g[1]) or g[2] != sorted(w[2])
+                                            for g, w in zip(got, want)):
+                out.append(f"Graph event writes {got}, expected {want}")
+        for pattern, want in (arg.get("requests") or {}).items():
+            got = sum(1 for r in graph.requests if re.search(pattern, unquote(r["path"])))
+            if got != want:
+                out.append(f"expected {want} Graph requests matching /{pattern}/, saw {got}")
+        if "distinct_tokens" in arg:
+            # [regex, regex]: the requests matching each path regex were made with different tokens
+            def tokens(rx):
+                return {r["headers"].get("authorization") for r in graph.requests
+                        if r["method"] != "GET" and re.search(rx, r["path"])}
+            first, second = (tokens(rx) for rx in arg["distinct_tokens"])
+            if not first or not second or first & second:
+                out.append(f"expected different tokens for {arg['distinct_tokens']}, saw {first} and {second}")
+        if "max_request_bytes" in arg:
+            largest = max((r["bytes"] for r in graph.requests), default=0)
+            if largest > arg["max_request_bytes"]:
+                out.append(f"largest Graph request was {largest} bytes, over {arg['max_request_bytes']}")
+        return out
+
+    def expect_test_auth(self, arg: dict) -> list:
+        """Run `--mode test` (the client's account-add check) and compare its JSON: `error` (the
+        error code, or null), `error_service`, and `log` / `log_absent` regexes on its log."""
+        r = self.ms.run_mode("test")
+        try:
+            resp = json.loads(r.stdout.strip().splitlines()[-1])
+        except (IndexError, json.JSONDecodeError):
+            return [f"--mode test printed no JSON (exit {r.returncode}): {r.stdout[-300:]} {r.stderr[-300:]}"]
+        self._note(f"--mode test said: error={resp.get('error')!r} service={resp.get('error_service')!r}")
+        out = []
+        if "error" in arg and resp.get("error") != arg["error"]:
+            out.append(f"--mode test error {resp.get('error')!r}, expected {arg['error']!r}: {resp.get('log', '')[-300:]}")
+        if "error_service" in arg and resp.get("error_service") != arg["error_service"]:
+            out.append(f"--mode test error_service {resp.get('error_service')!r}, expected {arg['error_service']!r}")
+        log = resp.get("log") or ""
+        for pattern in arg.get("log", []):
+            if not re.search(pattern, log):
+                out.append(f"--mode test log has no match for {pattern!r}")
+        for pattern in arg.get("log_absent", []):
+            if re.search(pattern, log):
+                out.append(f"--mode test log matches {pattern!r}")
+        return out
+
+    def expect_task_error(self, arg: dict) -> list:
+        """{label: error key, or null for success, or {key, debuginfo: regex}}: how each
+        labelled task finished."""
+        out = []
+        for label, want in arg.items():
+            with self.ms.db() as c:
+                row = c.execute("SELECT data FROM Task WHERE id = ?", (self.labels[label],)).fetchone()
+            error = (json.loads(row[0]).get("error") or {}) if row else {}
+            got = error.get("key") if error else None
+            want_key = want.get("key") if isinstance(want, dict) else want
+            if got != want_key:
+                out.append(f"task {label} finished with error {got!r} ({error.get('debuginfo', '')}), expected {want_key!r}")
+            elif isinstance(want, dict) and "debuginfo" in want and not re.search(want["debuginfo"], error.get("debuginfo", "")):
+                out.append(f"task {label} error debuginfo {error.get('debuginfo', '')!r} does not match {want['debuginfo']!r}")
         return out
 
     def expect_rules_ready(self, arg: dict) -> list:
@@ -893,6 +1415,140 @@ class ScenarioRun:
                                    f"metadata={[e.get('pluginId') for e in m.get('metadata') or []]} v={m.get('v')}")
         return out
 
+    def expect_calendars_match_server(self, arg: dict) -> list:
+        """Every VEVENT calendar on the DAV server has its Calendar row and every resource in it its
+        Event rows, with the server's etag, and nothing else is stored. `missing: [hrefs]` names
+        resources the engine rightly leaves out, such as those outside its sync window."""
+        with self.ms.db() as c:
+            return dbmod.compare_dav(self._dav().truth("calendar"), dbmod.dav_events(c), arg.get("missing") or [])
+
+    def expect_contacts_match_server(self, arg: dict) -> list:
+        """As calendars_match_server, for the cards of the address book the engine syncs."""
+        with self.ms.db() as c:
+            return dbmod.compare_dav(self._dav().truth("address_book"), dbmod.dav_contacts(c), arg.get("missing") or [])
+
+    def expect_dav(self, arg: dict) -> list:
+        """What the DAV server was asked and holds. `requests: {regex: n or {min, max}}` https
+        requests by `METHOD [report] path`;
+        `holds: {collection: {resource: {has: [lines], lacks: [text]} or null}}`."""
+        dav = self._dav()
+        out = []
+        for pattern, want in (arg.get("requests") or {}).items():
+            got = len([r for r in dav.requests if r.scheme == "https" and re.search(pattern, str(r))])
+            low, high = (want.get("min", 0), want.get("max", got)) if isinstance(want, dict) else (want, want)
+            if not low <= got <= high:
+                out.append(f"{got} DAV requests match /{pattern}/, expected {want}")
+        for slug, resources in (arg.get("holds") or {}).items():
+            held = dav.store.collections[slug].resources
+            for name, want in resources.items():
+                if (name in held) != (want is not None):
+                    out.append(f"{slug}/{name} is {'' if name in held else 'not '}on the server; it holds {sorted(held)}")
+                    continue
+                data = held[name].data if want is not None else ""
+                out += [f"{slug}/{name}: no line {line!r} in {data!r}" for line in (want or {}).get("has", [])
+                        if line not in data.splitlines()]
+                out += [f"{slug}/{name} holds {text!r}: {data!r}" for text in (want or {}).get("lacks", []) if text in data]
+        return out
+
+    def expect_calendars(self, arg: dict) -> list:
+        """Calendar rows, by name, and no others: `{name: {key: value}}` checks keys of the
+        row's JSON (`path`, `color`, `read_only`, `owner`)."""
+        with self.ms.db() as c:
+            rows = [json.loads(r[0]) for r in c.execute("SELECT data FROM Calendar").fetchall()]
+        by_name = {row.get("name"): row for row in rows}
+        out = []
+        names = sorted(row.get("name") for row in rows)
+        if names != sorted(arg):
+            out.append(f"calendars {names}, expected {sorted(arg)}")
+        for name, want in arg.items():
+            row = by_name.get(name)
+            for key, value in ((want or {}).items() if row else []):
+                if row.get(key) != value:
+                    out.append(f"calendar {name!r}: {key} {row.get(key)!r}, expected {value!r}")
+        return out
+
+    def expect_events(self, arg: dict) -> list:
+        """Event rows, and no others: `{"<icsuid>|<recurrenceId>": {key: value, ics_has: [lines], ics_lacks: [text]}}`
+        checks keys of the row's JSON (`href`, `etag`, `status`), lines its ICS must hold and text it must not."""
+        with self.ms.db() as c:
+            rows = [json.loads(r[0]) for r in c.execute("SELECT data FROM Event").fetchall()]
+        keys = sorted(f"{row.get('icsuid')}|{row.get('rid', '')}" for row in rows)
+        out = []
+        if keys != sorted(arg):
+            out.append(f"events {keys}, expected {sorted(arg)}")
+        by_key = {f"{row.get('icsuid')}|{row.get('rid', '')}": row for row in rows}
+        for key, want in arg.items():
+            row = by_key.get(key)
+            if row is None:
+                continue
+            want = dict(want or {})
+            lines = (row.get("ics") or "").splitlines()   # XML parsing turns CalDAV's CRLF into LF
+            for line in want.pop("ics_has", []):
+                if line not in lines:
+                    out.append(f"event {key}: no ICS line {line!r} in {lines}")
+            for text in want.pop("ics_lacks", []):
+                if text in (row.get("ics") or ""):
+                    out.append(f"event {key}: ICS holds {text!r}: {lines}")
+            for k, v in want.items():
+                if row.get(k) != v:
+                    out.append(f"event {key}: {k} {row.get(k)!r}, expected {v!r}")
+        return out
+
+    def expect_event_count(self, arg) -> list:
+        """How many Event rows the engine holds."""
+        with self.ms.db() as c:
+            got = c.execute("SELECT count(*) FROM Event").fetchone()[0]
+        return [] if got == arg else [f"expected {arg} Event rows, found {got}"]
+
+    def expect_contacts(self, arg: dict) -> list:
+        """Contact rows. `mail: {email: name}` checks found-in-mail contacts by email (`null`:
+        there must be none); `carddav: {id: {email, name}}` checks address-book contacts by id;
+        `graph: {Graph id: {email, name, hidden, info: {field: value}}}` Graph contacts by their
+        Graph id, `graph_count` how many there are, and `books: {source: n}` the ContactBooks.
+        A dict value may also check `refs` (the autocomplete score) and `hidden`. Each contact
+        found must have the ContactSearch row the engine indexes for it (email with `@` as a
+        space, then name), which is what composer autocomplete matches."""
+        out = []
+
+        def check(label, row, want):
+            if want is None:
+                if row:
+                    out.append(f"contact {label}: expected none, found one named {row['name']!r}")
+                return
+            if not row:
+                out.append(f"contact {label}: missing")
+                return
+            for key, value in (want if isinstance(want, dict) else {"name": want}).items():
+                if row[key] != value:
+                    out.append(f"contact {label}: {key} {row[key]!r}, expected {value!r}")
+            indexed = row["email"].replace("@", " ", 1) + " " + row["name"]
+            if row["search"] != indexed:
+                out.append(f"contact {label}: ContactSearch holds {row['search']!r}, expected {indexed!r}")
+
+        with self.ms.db() as c:
+            for email, want in (arg.get("mail") or {}).items():
+                check(email, dbmod.contact(c, "mail", email=email), want)
+            for cid, want in (arg.get("carddav") or {}).items():
+                check(cid, dbmod.contact(c, "carddav", id=cid), want)
+            for graph_id, want in (arg.get("graph") or {}).items():
+                row = dbmod.graph_contact(c, graph_id)
+                want = dict(want) if isinstance(want, dict) else want
+                info_want = want.pop("info", {}) if isinstance(want, dict) else {}
+                check(graph_id, row, want)
+                for key, value in info_want.items():
+                    if row and row["json"]["info"].get(key) != value:
+                        out.append(f"contact {graph_id}: info.{key} {row['json']['info'].get(key)!r}, expected {value!r}")
+            if "graph_count" in arg:
+                got = c.execute("SELECT COUNT(*) FROM Contact WHERE source = 'graph'").fetchone()[0]
+                if got != arg["graph_count"]:
+                    names = [r[0] for r in c.execute("SELECT json_extract(data, '$.name') FROM Contact WHERE source = 'graph'")]
+                    out.append(f"expected {arg['graph_count']} Graph contacts, found {got}: {names}")
+            for source, want in (arg.get("books") or {}).items():
+                got = c.execute("SELECT COUNT(*) FROM ContactBook WHERE json_extract(data, '$.source') = ?", (source,)).fetchone()[0]
+                if got != want:
+                    out.append(f"expected {want} {source} ContactBooks, found {got}")
+        return out
+
     def expect_connection_error(self, arg: dict) -> list:
         """The ProcessState deltas from beginConnectionError / endConnectionError, which drive
         the client's offline banner. `reported: true` needs a connectionError: true among
@@ -904,6 +1560,84 @@ class ScenarioRun:
                        f"ProcessState deltas were {states}")
         if arg.get("cleared") and (not states or states[-1] is not False):
             out.append(f"expected the connection error to be cleared, ProcessState deltas were {states}")
+        return out
+
+    def expect_search(self, arg: dict) -> list:
+        """{label: {message_ids: [Message-ID headers], error, folder_errors}}: the final
+        ProcessSearchResult for the search labelled `label` holds exactly those messages' threads."""
+        out = []
+        for label, want in arg.items():
+            got = self._search_result(self.labels[label])
+            if got is None:
+                out.append(f"search {label}: no final ProcessSearchResult")
+                continue
+            if got.get("error") != want.get("error"):
+                out.append(f"search {label}: error {got.get('error')!r}, expected {want.get('error')!r}")
+            if "message_ids" in want:
+                # The engine answers with threads; every scenario message is its own thread,
+                # so the expected threads are those of the named messages.
+                wanted = [h.strip("<>") for h in want["message_ids"]]
+                with self.ms.db() as c:
+                    rows = c.execute("SELECT headerMessageId, threadId FROM Message").fetchall()
+                thread_of = {(r["headerMessageId"] or "").strip("<>"): r["threadId"] for r in rows}
+                missing = [h for h in wanted if h not in thread_of]
+                if missing:
+                    out.append(f"search {label}: messages {missing} are not in the engine's database")
+                expected = sorted({thread_of[h] for h in wanted if h in thread_of})
+                got_threads = got.get("threadIds", [])
+                if len(set(got_threads)) != len(got_threads):
+                    out.append(f"search {label}: threadIds repeat: {got_threads}")
+                if sorted(set(got_threads)) != expected:
+                    names = {v: k for k, v in thread_of.items()}
+                    out.append(f"search {label}: matched {sorted(names.get(t, t) for t in got_threads)}, expected {sorted(wanted)}")
+            if "folder_errors" in want and len(got.get("errors", [])) != want["folder_errors"]:
+                out.append(f"search {label}: folder errors {got.get('errors')}, expected {want['folder_errors']}")
+            # The candidate fetch's final counts: matched messages kept after the cap, those
+            # whose body is stored, and those skipped (over the size limit, or gone).
+            for key in ("candidates", "fetched", "skipped", "phase"):
+                if key in want and got.get(key) != want[key]:
+                    out.append(f"search {label}: {key} {got.get(key)!r}, expected {want[key]!r}")
+            # Progress results in the fetching phase: one when the search phase ends, then one
+            # per batch. Results of one search share an id, so those queued before the stream
+            # flushes merge into the latest (DeltaStreamItem::upsertModelJSON): a minimum.
+            if "fetch_events" in want:
+                events = [m for d in self.ms.deltas("ProcessSearchResult") for m in d.models
+                          if m.get("id") == self.labels[label] and m.get("phase") == "fetching" and not m.get("done")]
+                if len(events) < want["fetch_events"]["min"]:
+                    out.append(f"search {label}: {len(events)} fetching results, expected at least {want['fetch_events']['min']}")
+                if any(e.get("fetched", 0) > got.get("fetched", 0) for e in events):
+                    out.append(f"search {label}: a progress result counted more fetched than the final one")
+        return out
+
+    def expect_no_search_without_id(self, arg) -> list:
+        """A request without a searchId is never answered: no ProcessSearchResult has an empty id."""
+        stray = [m for d in self.ms.deltas("ProcessSearchResult") for m in d.models if not m.get("id")]
+        return [f"cancel produced results {stray}"] if stray else []
+
+    def expect_search_superseded(self, labels) -> list:
+        """[label, ...]: those searches were superseded or cancelled, so their one final
+        ProcessSearchResult reports `error: "superseded"`."""
+        out = []
+        for label in labels:
+            got = self._search_result(self.labels[label])
+            if got is None or got.get("error") != "superseded":
+                out.append(f"search {label}: final result {got}, expected error 'superseded'")
+        return out
+
+    def expect_search_done_once(self, arg) -> list:
+        """Every search the scenario sent shows `done` exactly once in the streamed output.
+        This checks the stream, not how often the engine emitted: results of one search queued
+        before the stream flushes merge into one (DeltaStreamItem::upsertModelJSON), so two
+        terminal results close together would show as one. It catches a search that never
+        reports done, or one that reports it in two flushes."""
+        out = []
+        for label, search_id in self.labels.items():
+            if not isinstance(search_id, str) or not search_id.startswith("search-"):
+                continue
+            n = sum(1 for d in self.ms.deltas("ProcessSearchResult") for m in d.models
+                    if m.get("id") == search_id and m.get("done"))
+            if n != 1:
+                out.append(f"search {label}: reported done {n} times")
         return out
 
     def expect_deltas(self, arg: dict) -> list:

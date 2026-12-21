@@ -87,20 +87,35 @@ XOAuth2TokenManager::~XOAuth2TokenManager() {
 
 
 
-XOAuth2Parts XOAuth2TokenManager::partsForAccount(shared_ptr<Account> account, OAuthResource resource) {
+static string labelForAudience(OAuthTokenAudience audience) {
+    switch (audience) {
+        case OAuthTokenAudience::Mail: return "";
+        case OAuthTokenAudience::MicrosoftGraphMail: return "Graph mail";
+        case OAuthTokenAudience::MicrosoftGraphCalendars: return "Graph calendars";
+        case OAuthTokenAudience::MicrosoftGraphContacts: return "Graph contacts";
+    }
+    return "";
+}
+
+static string cacheKey(shared_ptr<Account> account, OAuthTokenAudience audience) {
+    return account->id() + ":" + to_string(static_cast<int>(audience));
+}
+
+XOAuth2Parts XOAuth2TokenManager::partsForAccount(shared_ptr<Account> account, OAuthTokenAudience audience) {
+    string label = labelForAudience(audience);
+    string key = cacheKey(account, audience);
+
     // There's not much of a point to having two threads request the same token at once.
     // Only allow one thread to access / update the cache and make others wait until it
-    // exits. The lock is held across the network refresh on purpose: a rotated refresh token
-    // saved by one resource must be the one the next refresh sends, and concurrent callers
-    // would otherwise each redeem the same token. The cost is that every account's token
-    // request queues behind a slow one, bounded by the refresh request's timeout (this manager
-    // has always worked this way).
+    // exits.
     lock_guard<mutex> guard(_cacheLock);
 
-    XOAuth2Parts cached;
-    // buffer of 60 sec since we actually need time to use the token
-    if (_cache.lookup(account->id(), resource, time(0), 60, cached)) {
-        return cached;
+    if (_cache.find(key) != _cache.end()) {
+        XOAuth2Parts parts = _cache.at(key);
+        // buffer of 60 sec since we actually need time to use the token
+        if (parts.expiryDate > time(0) + 60) {
+            return parts;
+        }
     }
 
     auto refreshClientId = account->refreshClientId();
@@ -108,8 +123,9 @@ XOAuth2Parts XOAuth2TokenManager::partsForAccount(shared_ptr<Account> account, O
         throw SyncException("invalid-xoauth2-resp", "XOAuth2 token expired and Mailspring no longer does server-side token refresh.", false);
     }
 
-    spdlog::get("logger")->info("Fetching XOAuth2 access token ({}) for {}", account->provider(), account->id());
-    json updated = MakeOAuthRefreshRequest(account->provider(), refreshClientId, account->refreshToken(), resource);
+    spdlog::get("logger")->info("Fetching XOAuth2 access token ({}{}) for {}", account->provider(),
+        label.empty() ? "" : ", " + label, account->id());
+    json updated = MakeOAuthRefreshRequest(account->provider(), refreshClientId, account->refreshToken(), audience);
 
     // A 2xx does not mean the body is a token response: a captive portal or intercepting
     // proxy answers 200 with its own sign-in page, which PerformJSONRequest returns as
@@ -139,6 +155,12 @@ XOAuth2Parts XOAuth2TokenManager::partsForAccount(shared_ptr<Account> account, O
     parts.username = account->IMAPUsername();
     parts.accessToken = accessTokenOf(updated);
     parts.expiryDate = time(0) + expiresInOf(updated);
-    _cache.store(account->id(), resource, parts);
+    _cache[key] = parts;
     return parts;
+}
+
+// The IMAP/SMTP token: both callers retry an IMAP login the server refused.
+void XOAuth2TokenManager::invalidateTokenForAccount(shared_ptr<Account> account) {
+    lock_guard<mutex> guard(_cacheLock);
+    _cache.erase(cacheKey(account, OAuthTokenAudience::Mail));
 }

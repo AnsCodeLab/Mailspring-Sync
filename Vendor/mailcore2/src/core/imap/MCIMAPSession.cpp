@@ -385,6 +385,8 @@ void IMAPSession::init()
     mObsoleteTLSAllowed = false;
     mTLSCompatibilityLevel = MAILSTREAM_SSL_COMPAT_DEFAULT;
     mLastTLSErrorDescription = NULL;
+    mAcceptedCertificateSHA256 = NULL;
+    mLastCertificateChain = NULL;
     mVoIPEnabled = true;
     mDelimiter = 0;
     
@@ -411,7 +413,6 @@ void IMAPSession::init()
     mModSequenceValue = 0;
     mFolderMsgCount = 0;
     mFirstUnseenUid = 0;
-    mYahooServer = false;
     mCoremailServer = false;
     mRamblerRuServer = false;
     mHermesServer = false;
@@ -431,6 +432,7 @@ void IMAPSession::init()
     mAutomaticConfigurationDone = false;
     mShouldDisconnect = false;
     mLoginResponse = NULL;
+    mLoginResponseCode = NULL;
     mGmailUserDisplayName = NULL;
     mUnparsedResponseData = NULL;
 }
@@ -446,6 +448,7 @@ IMAPSession::~IMAPSession()
     MC_SAFE_RELEASE(mUnparsedResponseData);
     MC_SAFE_RELEASE(mGmailUserDisplayName);
     MC_SAFE_RELEASE(mLoginResponse);
+    MC_SAFE_RELEASE(mLoginResponseCode);
     MC_SAFE_RELEASE(mClientIdentity);
     MC_SAFE_RELEASE(mServerIdentity);
     MC_SAFE_RELEASE(mHostname);
@@ -456,6 +459,8 @@ IMAPSession::~IMAPSession()
     MC_SAFE_RELEASE(mDefaultNamespace);
     MC_SAFE_RELEASE(mCurrentFolder);
     MC_SAFE_RELEASE(mLastTLSErrorDescription);
+    MC_SAFE_RELEASE(mAcceptedCertificateSHA256);
+    MC_SAFE_RELEASE(mLastCertificateChain);
     pthread_mutex_destroy(&mIdleLock);
     pthread_mutex_destroy(&mConnectionLoggerLock);
 }
@@ -585,6 +590,11 @@ String * IMAPSession::loginResponse()
     return mLoginResponse;
 }
 
+String * IMAPSession::loginResponseCode()
+{
+    return mLoginResponseCode;
+}
+
 Data * IMAPSession::unparsedResponseData()
 {
     return mUnparsedResponseData;
@@ -596,11 +606,29 @@ static bool hasError(int errorCode)
             (errorCode != MAILIMAP_NO_ERROR_NON_AUTHENTICATED));
 }
 
+void IMAPSession::setAcceptedCertificateSHA256(String * sha256)
+{
+    MC_SAFE_REPLACE_COPY(String, mAcceptedCertificateSHA256, sha256);
+}
+
+String * IMAPSession::acceptedCertificateSHA256()
+{
+    return mAcceptedCertificateSHA256;
+}
+
+Array * IMAPSession::lastCertificateChain()
+{
+    return mLastCertificateChain;
+}
+
 bool IMAPSession::checkCertificate()
 {
+    MC_SAFE_REPLACE_RETAIN(Array, mLastCertificateChain, mailcore::certificateChain(mImap->imap_stream));
     if (!isCheckCertificateEnabled())
         return true;
-    return mailcore::checkCertificate(mImap->imap_stream, hostname());
+    if (mailcore::checkCertificate(mImap->imap_stream, hostname()))
+        return true;
+    return mailcore::isAcceptedCertificate(mLastCertificateChain, mAcceptedCertificateSHA256);
 }
 
 void IMAPSession::body_progress(size_t current, size_t maximum, void * context)
@@ -721,6 +749,7 @@ void IMAPSession::unsetup()
 void IMAPSession::connect(ErrorCode * pError)
 {
     MC_SAFE_RELEASE(mLastTLSErrorDescription);
+    MC_SAFE_RELEASE(mLastCertificateChain);
 
     if (mConnectionType == ConnectionTypeClear) {
         mTLSCompatibilityLevel = MAILSTREAM_SSL_COMPAT_DEFAULT;
@@ -744,6 +773,8 @@ void IMAPSession::connect(ErrorCode * pError)
                 MCLog("%s uses outdated encryption, connected at TLS compatibility level %i",
                       MCUTF8(mHostname), level);
             }
+            // A rejection at a weaker level isn't why anything later on this connection fails.
+            MC_SAFE_RELEASE(mLastTLSErrorDescription);
             return;
         }
 
@@ -853,7 +884,6 @@ void IMAPSession::connectWithCurrentCompatibilityLevel(ErrorCode * pError)
     
     if (mImap->imap_response != NULL) {
         MC_SAFE_REPLACE_RETAIN(String, mWelcomeString, String::stringWithUTF8Characters(mImap->imap_response));
-        mYahooServer = (mWelcomeString->locationOfString(MCSTR("yahoo.com")) != -1);
         mCoremailServer = (mWelcomeString->locationOfString(MCSTR("Coremail System IMap Server Ready")) != -1);
 #ifdef LIBETPAN_HAS_MAILIMAP_163_WORKAROUND
         if (mCoremailServer)
@@ -1071,6 +1101,12 @@ void IMAPSession::login(ErrorCode * pError)
             response = String::stringWithUTF8Characters(mImap->imap_response);
         }
         MC_SAFE_REPLACE_COPY(String, mLoginResponse, response);
+        // libetpan keeps a response code it has no type for, which is every RFC 5530 code, in rsp_atom.
+        String * code = NULL;
+        if (mImap->imap_response_info != NULL && mImap->imap_response_info->rsp_atom != NULL) {
+            code = String::stringWithUTF8Characters(mImap->imap_response_info->rsp_atom)->uppercaseString();
+        }
+        MC_SAFE_REPLACE_COPY(String, mLoginResponseCode, code);
         if (response->locationOfString(MCSTR("not enabled for IMAP use")) != -1) {
             * pError = ErrorGmailIMAPNotEnabled;
         }
@@ -2142,16 +2178,40 @@ void IMAPSession::findUIDsOfRecentHeaderMessageID(String * folder, String * head
         return;
     }
     
-    int min = lastFolderMessageCount() > 15 ? (lastFolderMessageCount() - 15) : 0;
-    set->addRange(RangeMake(min, lastFolderMessageCount() - min));
-    Array * lastFew = fetchMessagesByNumber(folder, IMAPMessagesRequestKindHeaders, set, nullptr, &err);
+    // Sequence numbers start at 1: a range starting at 0 is sent as "*:N", which is only
+    // message N, so in a folder of 15 messages or fewer only the newest one was checked.
+    unsigned int count = lastFolderMessageCount();
+    if (count == 0) {
+        return;
+    }
+    unsigned int min = count > 15 ? (count - 15) : 1;
+    set->addRange(RangeMake(min, count - min));
+
+    // Outlook.com (smtp-mail.outlook.com) replaces the Message-ID of submitted mail with one of
+    // its own (<...@...PROD.OUTLOOK.COM>) and keeps the client's in X-Microsoft-Original-Message-ID,
+    // so the copy it files in Sent can only be matched on that header.
+    String * originalMessageIDHeader = MCSTR("X-Microsoft-Original-Message-ID");
+    Array * lastFew = fetchMessagesByNumberWithExtraHeaders(folder, IMAPMessagesRequestKindHeaders, set, nullptr,
+                                                            Array::arrayWithObject(originalMessageIDHeader), &err);
     if (err != ErrorNone) {
         return;
     }
-    
+
     for (int ii = 0; ii < lastFew->count(); ii ++) {
         auto msg = (IMAPMessage *)lastFew->objectAtIndex(ii);
         if (msg->header()->messageID()->isEqual(headerMessageID)) {
+            uids->addIndex(msg->uid());
+            continue;
+        }
+        String * original = msg->header()->extraHeaderValueForName(originalMessageIDHeader);
+        if (original == NULL) {
+            continue;
+        }
+        original = original->stripWhitespace();
+        if (original->hasPrefix(MCSTR("<")) && original->hasSuffix(MCSTR(">")) && original->length() > 2) {
+            original = original->substringWithRange(RangeMake(1, original->length() - 2));
+        }
+        if (original->isEqual(headerMessageID)) {
             uids->addIndex(msg->uid());
         }
     }
@@ -3057,6 +3117,82 @@ Data * IMAPSession::fetchMessageByNumber(String * folder, uint32_t number,
     return fetchMessage(folder, false, number, progressCallback, pError);
 }
 
+HashMap * IMAPSession::fetchMessagesRawByUID(String * folder, IndexSet * uids,
+                                             IMAPProgressCallback * progressCallback, ErrorCode * pError)
+{
+    struct mailimap_section * section;
+    struct mailimap_fetch_att * fetch_att;
+    struct mailimap_fetch_type * fetch_type;
+    struct mailimap_set * set;
+    clist * fetch_result;
+    clistiter * iter;
+    int r;
+
+    selectIfNeeded(folder, pError);
+    if (* pError != ErrorNone)
+        return NULL;
+
+    mProgressItemsCount = 0;
+    mProgressCallback = progressCallback;
+
+    section = mailimap_section_new(NULL);
+    fetch_att = mailimap_fetch_att_new_body_peek_section(section);
+    fetch_type = mailimap_fetch_type_new_fetch_att(fetch_att);
+    set = setFromIndexSet(uids);
+    r = mailimap_uid_fetch(mImap, set, fetch_type, &fetch_result);
+    mailimap_set_free(set);
+    mailimap_fetch_type_free(fetch_type);
+    mProgressCallback = NULL;
+
+    if (r == MAILIMAP_ERROR_STREAM) {
+        mShouldDisconnect = true;
+        * pError = ErrorConnection;
+        return NULL;
+    }
+    else if (r == MAILIMAP_ERROR_PARSE) {
+        mShouldDisconnect = true;
+        * pError = ErrorParse;
+        return NULL;
+    }
+    else if (hasError(r)) {
+        * pError = ErrorFetch;
+        return NULL;
+    }
+
+    HashMap * result = HashMap::hashMap();
+    for (iter = clist_begin(fetch_result) ; iter != NULL ; iter = clist_next(iter)) {
+        struct mailimap_msg_att * msg_att = (struct mailimap_msg_att *) clist_content(iter);
+        uint32_t uid = 0;
+        char * text = NULL;
+        size_t text_length = 0;
+        clistiter * cur;
+        // A UID FETCH response always carries UID (RFC 3501 6.4.8); the body section is the
+        // part this fetch asked for.
+        for (cur = clist_begin(msg_att->att_list) ; cur != NULL ; cur = clist_next(cur)) {
+            struct mailimap_msg_att_item * item = (struct mailimap_msg_att_item *) clist_content(cur);
+            if (item->att_type != MAILIMAP_MSG_ATT_ITEM_STATIC) {
+                continue;
+            }
+            struct mailimap_msg_att_static * att_static = item->att_data.att_static;
+            if (att_static->att_type == MAILIMAP_MSG_ATT_UID) {
+                uid = att_static->att_data.att_uid;
+            }
+            else if (att_static->att_type == MAILIMAP_MSG_ATT_BODY_SECTION) {
+                text = att_static->att_data.att_body_section->sec_body_part;
+                text_length = att_static->att_data.att_body_section->sec_length;
+            }
+        }
+        if (uid == 0 || text == NULL) {
+            continue;
+        }
+        result->setObjectForKey(Value::valueWithUnsignedIntValue(uid), Data::dataWithBytes(text, (unsigned int) text_length));
+    }
+    mailimap_fetch_list_free(fetch_result);
+
+    * pError = ErrorNone;
+    return result;
+}
+
 Data * IMAPSession::fetchMessage(String * folder, bool identifier_is_uid, uint32_t identifier,
                                  IMAPProgressCallback * progressCallback, ErrorCode * pError)
 {
@@ -3684,11 +3820,29 @@ static struct mailimap_search_key * searchKeyFromSearchExpression(IMAPSearchExpr
         {
             return mailimap_search_key_new_not(searchKeyFromSearchExpression(expression->leftExpression()));
         }
+        case IMAPSearchKindFuzzy:
+        {
+            return mailimap_search_key_new_fuzzy(searchKeyFromSearchExpression(expression->leftExpression()));
+        }
 
         default:
         MCAssert(0);
         return NULL;
     }
+}
+
+bool IMAPSession::supportsFuzzySearch()
+{
+    return mailimap_has_extension(mImap, (char *)"SEARCH=FUZZY");
+}
+
+bool IMAPSession::acceptsNonSynchronizingLiterals()
+{
+    // LITERAL+, or LITERAL- for literals up to 4096 bytes (RFC 7888). Gmail has always been
+    // sent them here, whatever it advertises. iCloud advertises XAPPLELITERAL in place of
+    // LITERAL+ and accepts {n+} literals in SEARCH (live, Mailspring-Sync #164, 2026-10-25).
+    return mIsGmail || mailimap_has_extension(mImap, (char *)"LITERAL+") || mailimap_has_extension(mImap, (char *)"LITERAL-")
+        || mailimap_has_extension(mImap, (char *)"XAPPLELITERAL");
 }
 
 IndexSet * IMAPSession::search(String * folder, IMAPSearchExpression * expression, ErrorCode * pError)
@@ -3701,14 +3855,15 @@ IndexSet * IMAPSession::search(String * folder, IMAPSearchExpression * expressio
 
     clist * result_list = NULL;
     
-    const char * charset = "utf-8";
-    if (mYahooServer) {
-        charset = NULL;
-    }
-    
+    // Yahoo answers BAD to any other spelling of the charset and then reads the literal that
+    // follows as a command of its own (live, Mailspring-Sync #164, 2026-10-25); without
+    // CHARSET it answers no results and no error.
+    const char * charset = "UTF-8";
+
+    // A quoted string is 7-bit only (RFC 3501 4.3), so non-ASCII terms go as literals.
     int r;
     key = searchKeyFromSearchExpression(expression);
-    if (mIsGmail) {
+    if (acceptsNonSynchronizingLiterals()) {
         r = mailimap_uid_search_literalplus(mImap, charset, key, &result_list);
     }
     else {

@@ -39,6 +39,9 @@
     <ClCompile Include="..\MailSync\Placement.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="..\MailSync\SearchWorker.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="..\MailSync\MailUtils.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -174,10 +177,13 @@
     <ClCompile Include="..\MailSync\GoogleContactsWorker.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="..\MailSync\GraphCalendarWorker.cpp">
+    <ClCompile Include="..\MailSync\MicrosoftCalendarWorker.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="..\MailSync\GraphEventConverter.cpp">
+    <ClCompile Include="..\MailSync\MicrosoftContactsWorker.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="..\MailSync\GraphICS.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="..\MailSync\Models\ContactBook.cpp">

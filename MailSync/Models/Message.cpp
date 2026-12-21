@@ -384,13 +384,9 @@ bool Message::hasIncomingCopy(MailStore * store) {
         if (role != "all") {
             return true;
         }
-        bool inInbox = false, outgoing = false;
-        for (auto & l : labels()) {
-            string name = l.get<string>();
-            inInbox = inInbox || name == "\\Inbox";
-            outgoing = outgoing || name == "\\Sent" || name == "\\Draft";
-        }
-        if (inInbox || !outgoing) {
+        auto roles = _labelRoles();
+        bool outgoing = roles.count("sent") || roles.count("drafts");
+        if (roles.count("inbox") || !outgoing) {
             return true;
         }
     }
@@ -406,28 +402,31 @@ bool Message::isInInbox(MailStore * store) {
 }
 
 // True when any copy is in a folder with the given role, or (Gmail) in All Mail
-// carrying a label whose name contains it.
-bool Message::_isIn(MailStore * store, string roleAlsoLabelName) {
+// carrying the system label with that role.
+bool Message::_isIn(MailStore * store, string role) {
     for (auto & folderId : folderIds()) {
-        string role = folderRole(store, folderId);
-        if (role == roleAlsoLabelName) {
+        string folderRoleName = folderRole(store, folderId);
+        if (folderRoleName == role) {
             return true;
         }
-        if (role != "all") {
-            continue;
-        }
-        string needle = roleAlsoLabelName;
-        for (auto & l : labels()) {
-            string ln = l.get<string>();
-            auto it = std::search(ln.begin(), ln.end(), needle.begin(), needle.end(), [](char ch1, char ch2) {
-                return std::toupper(ch1) == std::toupper(ch2);
-            });
-            if (it != ln.end()) {
-                return true;
-            }
+        if (folderRoleName == "all" && _labelRoles().count(role)) {
+            return true;
         }
     }
     return false;
+}
+
+// The roles of the Gmail system labels this message's All Mail copy carries. They come
+// from the X-GM-LABELS names, not the account's Labels: Sent Mail may be hidden from IMAP.
+set<string> Message::_labelRoles() {
+    set<string> roles;
+    for (auto & l : labels()) {
+        string role = MailUtils::roleForGmailLabelName(l.get<string>());
+        if (role != "") {
+            roles.insert(role);
+        }
+    }
+    return roles;
 }
 
 time_t Message::syncedAt() {

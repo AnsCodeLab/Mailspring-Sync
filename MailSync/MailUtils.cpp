@@ -10,6 +10,7 @@
 //
 
 #include "MailUtils.hpp"
+#include <algorithm>
 #include "MetadataExpirationWorker.hpp"
 #include "SyncException.hpp"
 #include "sha256.h"
@@ -18,6 +19,7 @@
 #include "Label.hpp"
 #include "Account.hpp"
 #include "Query.hpp"
+#include "strlib.h"
 
 #include <random>
 
@@ -57,7 +59,9 @@ static vector<string> unworthyPrefixes = {
     "list",
     "distribute",
     "catchall",
-    "catch-all"
+    "catch-all",
+    "mailer-daemon",
+    "postmaster"
 };
 
 bool create_directory(string dir) {
@@ -235,6 +239,33 @@ Address * MailUtils::addressFromContactJSON(json & j) {
     return Address::addressWithMailbox(AS_MCSTR(j["email"].get<string>()));
 }
 
+/*
+ Two kinds of received-mail address that contactKeyForEmail's prefix list doesn't catch and
+ that nobody writes back to: a relay signing with a person's name ("Erin Hewgley via
+ DocuSign", "Mats Lewan via LinkedIn", Google Groups), and a reply token minted per message
+ ("reply+a1b2c3d4e5f6@reply.github.com", "monorail+v2.463707639@chromium.org"). Only the
+ ENVELOPE is in hand when contacts are counted, so List-Id, Precedence and Auto-Submitted
+ can't be consulted; this is the address-level approximation the review of Sync #178 asked
+ for, and it need not be exhaustive.
+ */
+bool MailUtils::isAutomatedSender(string name, string email) {
+    transform(name.begin(), name.end(), name.begin(), ::tolower);
+    if (name.find(" via ") != string::npos) {
+        return true;
+    }
+    // A reply token: "+" followed by eight or more characters that include a digit. People's
+    // own plus-addresses ("brian+lists") carry a word, not a token.
+    const string local = email.substr(0, email.find('@'));
+    const size_t plus = local.find('+');
+    if (plus != string::npos) {
+        const string tag = local.substr(plus + 1);
+        if (tag.size() >= 8 && any_of(tag.begin(), tag.end(), [](unsigned char ch) { return isdigit(ch); })) {
+            return true;
+        }
+    }
+    return false;
+}
+
 string MailUtils::contactKeyForEmail(string email) {
     
     // lowercase the email
@@ -263,6 +294,33 @@ string MailUtils::contactKeyForEmail(string email) {
     }
     
     return email;
+}
+
+/*
+ The display name a found-in-mail contact should carry, or "" when the header's isn't one.
+ Old Apple Mail (2006-2011) wrote the address again in angle brackets as the name, `")"`,
+ and quoted encoded-words whose decoded text keeps its quotes, and mailcore parses all of
+ them faithfully. Matches the client's ContactDisplayName helper.
+ */
+string MailUtils::contactNameFromHeader(string name, string email) {
+    name = trim(name);
+    if (name.size() >= 2 && name.front() == '"' && name.back() == '"') {
+        name = trim(name.substr(1, name.size() - 2));
+    }
+
+    string bare = name;
+    if (bare.size() >= 2 && bare.front() == '<' && bare.back() == '>') {
+        bare = trim(bare.substr(1, bare.size() - 2));
+    }
+    if (toLowerCase(bare) == toLowerCase(trim(email))) {
+        return "";
+    }
+
+    // Note: any non-ASCII byte counts as a letter, so names in other scripts are kept.
+    bool hasLetterOrDigit = any_of(name.begin(), name.end(), [](unsigned char c) {
+        return c >= 0x80 || isalnum(c);
+    });
+    return hasLetterOrDigit ? name : "";
 }
 
 int MailUtils::compareEmails(void * a, void * b, void * context) {
@@ -314,6 +372,17 @@ vector<string> MailUtils::roles() {
     return {"all", "sent", "drafts", "spam", "important", "starred", "archive", "inbox", "trash", "snoozed"};
 }
 
+// An \All mailbox (role "all") is a *duplicate view* of messages that also live in Inbox /
+// Sent / Archive - ProtonMail Bridge's "All Mail" is the common case - so it is neither synced
+// nor searched (#137). Gmail is the one provider where All Mail is the *primary* message store,
+// synced alongside spam/trash with the rest derived from X-GM-LABELS. The containerFolder
+// clause keeps a Bridge build that does not advertise SPECIAL-USE (leaving "All Mail" without
+// a role) on the same rule.
+bool MailUtils::isDuplicateAllMail(Account * account, Folder * folder, bool isGmail) {
+    return (!isGmail && folder->role() == "all") ||
+           (account->containerFolder() != "" && folder->path() == "All Mail");
+}
+
 string MailUtils::roleForFolder(string containerFolderPath, string mainPrefix, IMAPFolder * folder) {
     string role = MailUtils::roleForFolderViaFlags(mainPrefix, folder);
     if (role == "") {
@@ -358,49 +427,29 @@ string MailUtils::roleForFolderViaFlags(string mainPrefix, IMAPFolder * folder) 
     return "";
 }
 
-string MailUtils::roleForFolderViaPath(string containerFolderPath, string mainPrefix, IMAPFolder * folder) {
+// The folder's path without the namespace prefix or the delimiter that follows it.
+static string _pathInNamespace(string mainPrefix, IMAPFolder * folder) {
     string delimiter {folder->delimiter()};
     string path = string(folder->path()->UTF8Characters());
 
-    // Strip the namespace prefix if it's present
     if ((mainPrefix.size() > 0) && (path.size() > mainPrefix.size()) && (path.substr(0, mainPrefix.size()) == mainPrefix)) {
         path = path.substr(mainPrefix.size());
     }
-    
-    // Strip the delimiter if the delimiter is the first character after stripping prefix
     if (path.size() > 1 && path.substr(0, 1) == delimiter) {
         path = path.substr(1);
     }
+    return path;
+}
 
-    string unprefixedPath = path;
-    transform(path.begin(), path.end(), path.begin(), ::tolower);
-    transform(containerFolderPath.begin(), containerFolderPath.end(), containerFolderPath.begin(), ::tolower);
-
-    // In our [Mailspring] subfolder, folder names are roles:
-    // [mailspring]/snoozed = snoozed
-    // [mailspring]/XXX = xxx
-    string mailspringPrefix = MAILSPRING_FOLDER_PREFIX_V1 + delimiter;
-    transform(mailspringPrefix.begin(), mailspringPrefix.end(), mailspringPrefix.begin(), ::tolower);
-    if (path.size() > mailspringPrefix.size() && path.substr(0, mailspringPrefix.size()) == mailspringPrefix) {
-        return path.substr(mailspringPrefix.size());
-    }
-
-           mailspringPrefix = MAILSPRING_FOLDER_PREFIX_V2 + delimiter;
-    transform(mailspringPrefix.begin(), mailspringPrefix.end(), mailspringPrefix.begin(), ::tolower);
-    if (path.size() > mailspringPrefix.size() && path.substr(0, mailspringPrefix.size()) == mailspringPrefix) {
-        return path.substr(mailspringPrefix.size());
-    }
-
-    if (containerFolderPath != "") {
-           mailspringPrefix = containerFolderPath + delimiter;
-      transform(mailspringPrefix.begin(), mailspringPrefix.end(), mailspringPrefix.begin(), ::tolower);
-      if (path.size() > mailspringPrefix.size() && path.substr(0, mailspringPrefix.size()) == mailspringPrefix) {
-         return path.substr(mailspringPrefix.size());
-      }
+string MailUtils::roleForFolderViaPath(string containerFolderPath, string mainPrefix, IMAPFolder * folder) {
+    string role = MailUtils::roleForMailspringFolder(containerFolderPath, mainPrefix, folder);
+    if (role != "") {
+        return role;
     }
 
     // COMMON_FOLDER_NAMES is keyed by lowercase UTF-8, but LIST returns non-ASCII names in
     // modified UTF-7 (RFC 3501 5.1.3), e.g. "Ko&AWE-" for "Koš".
+    string unprefixedPath = _pathInNamespace(mainPrefix, folder);
     String * name = AS_MCSTR(unprefixedPath);
     if (unprefixedPath.find('&') != string::npos) {
         String * decoded = name->mUTF7DecodedString();
@@ -416,20 +465,96 @@ string MailUtils::roleForFolderViaPath(string containerFolderPath, string mainPr
     return "";
 }
 
-string MailUtils::pathForFile(string root, File * file, bool create) {
-    string id = file->id();
+// In our Mailspring folders, folder names are roles: [Mailspring]/Snoozed is snoozed.
+string MailUtils::roleForMailspringFolder(string containerFolderPath, string mainPrefix, IMAPFolder * folder) {
+    string delimiter {folder->delimiter()};
+    string path = _pathInNamespace(mainPrefix, folder);
+    transform(path.begin(), path.end(), path.begin(), ::tolower);
+
+    for (string prefix : {MAILSPRING_FOLDER_PREFIX_V1, MAILSPRING_FOLDER_PREFIX_V2, containerFolderPath}) {
+        if (prefix == "") {
+            continue;
+        }
+        prefix += delimiter;
+        transform(prefix.begin(), prefix.end(), prefix.begin(), ::tolower);
+        if (path.size() > prefix.size() && path.substr(0, prefix.size()) == prefix) {
+            return path.substr(prefix.size());
+        }
+    }
+    return "";
+}
+
+static string _roleForGmailSystemMailbox(IMAPFolder * folder) {
+    string path = string(folder->path()->UTF8Characters());
+    transform(path.begin(), path.end(), path.begin(), ::toupper);
+    if (path == "INBOX") {
+        return "inbox";
+    }
+    for (auto & mailbox : GMAIL_SYSTEM_MAILBOXES) {
+        if (folder->flags() & mailbox.listFlag) {
+            return mailbox.role;
+        }
+    }
+    return "";
+}
+
+/*
+ Roles for a Gmail LIST response, in the same order. Gmail's system mailboxes take theirs from
+ GMAIL_SYSTEM_MAILBOXES and INBOX from its name. The one role Gmail doesn't give is snoozed,
+ which goes to the first of Mailspring's Snoozed labels (a legacy [Mailspring]/Snoozed can sit
+ beside Mailspring/Snoozed). Every other label has none: labelForXGMLabelName resolves \Sent
+ through the role, and the client archives into an "archive" label in place of All Mail.
+*/
+vector<string> MailUtils::rolesForGmailFolders(string containerFolderPath, string mainPrefix, Array * folders) {
+    vector<string> result;
+    bool snoozedAssigned = false;
+    for (unsigned int ii = 0; ii < folders->count(); ii++) {
+        IMAPFolder * folder = (IMAPFolder *)folders->objectAtIndex(ii);
+        string role = _roleForGmailSystemMailbox(folder);
+        if (role == "" && !snoozedAssigned && MailUtils::roleForMailspringFolder(containerFolderPath, mainPrefix, folder) == "snoozed") {
+            role = "snoozed";
+            snoozedAssigned = true;
+        }
+        result.push_back(role);
+    }
+    return result;
+}
+
+string MailUtils::roleForGmailLabelName(const string & xgmLabel) {
+    for (auto & mailbox : GMAIL_SYSTEM_MAILBOXES) {
+        if (mailbox.xgmLabel != "" && mailbox.xgmLabel == xgmLabel) {
+            return mailbox.role;
+        }
+    }
+    return "";
+}
+
+// files/<id[0:2]>/<id[2:4]>/<id>/, the layout the client's AttachmentStore reads.
+static vector<string> directoryLevelsForFile(string root, string id) {
     transform(id.begin(), id.end(), id.begin(), ::tolower);
-    
-    if (create && !create_directory(root)) { return ""; }
-    string path = root + FS_PATH_SEP + id.substr(0, 2);
-    if (create && !create_directory(path)) { return ""; }
-    path += FS_PATH_SEP + id.substr(2, 2);
-    if (create && !create_directory(path)) { return ""; }
-    path += FS_PATH_SEP + id;
-    if (create && !create_directory(path)) { return ""; }
-    
-    path += FS_PATH_SEP + file->safeFilename();
-    return path;
+    vector<string> levels { root };
+    for (const string & part : { id.substr(0, 2), id.substr(2, 2), id }) {
+        levels.push_back(levels.back() + FS_PATH_SEP + part);
+    }
+    return levels;
+}
+
+string MailUtils::filesRootPath() {
+    return getEnvUTF8("CONFIG_DIR_PATH") + FS_PATH_SEP + "files";
+}
+
+string MailUtils::directoryForFile(string root, string fileId) {
+    return directoryLevelsForFile(root, fileId).back();
+}
+
+string MailUtils::pathForFile(string root, File * file, bool create) {
+    vector<string> levels = directoryLevelsForFile(root, file->id());
+    if (create) {
+        for (const string & level : levels) {
+            if (!create_directory(level)) { return ""; }
+        }
+    }
+    return levels.back() + FS_PATH_SEP + file->filenameOnDisk();
 }
 
 shared_ptr<Label> MailUtils::labelForXGMLabelName(string mlname, vector<shared_ptr<Label>> allLabels) {
@@ -439,27 +564,17 @@ shared_ptr<Label> MailUtils::labelForXGMLabelName(string mlname, vector<shared_p
         }
     }
     
-    // \\Inbox should match INBOX
-    if (mlname.substr(0, 1) == "\\") {
-        mlname = mlname.substr(1, mlname.length() - 1);
-        transform(mlname.begin(), mlname.end(), mlname.begin(), ::tolower);
-
+    // A system label is shown by the Label with its role (GMAIL_SYSTEM_MAILBOXES): \Sent is
+    // "[Gmail]/Sent Mail" or its localized name, \Inbox is INBOX. None has it while the user
+    // hides that label from IMAP, which is expected and not worth a log line.
+    string role = MailUtils::roleForGmailLabelName(mlname);
+    if (role != "") {
         for (const auto & label : allLabels) {
-            string path(label->path());
-            transform(path.begin(), path.end(), path.begin(), ::tolower);
-            if (path.substr(0, 8) == "[gmail]/") {
-                path = path.substr(8, path.length() - 8);
-            }
-                
-            if (path == mlname) {
-                return label;
-            }
-            
-            // sent => [Gmail]/Sent Mail (sent), draft => [Gmail]/Drafts (drafts)
-            if ((label->role() == mlname) || (label->role() == mlname + "s")) {
+            if (label->role() == role) {
                 return label;
             }
         }
+        return shared_ptr<Label>{};
     }
 
     cout << "\n\nIMPORTANT --- Label not found: " << mlname;
@@ -575,6 +690,24 @@ string MailUtils::idForDraftHeaderMessageId(string accountId, string headerMessa
     string src_str = accountId + ":" + headerMessageId;
     picosha2::hash256(src_str.begin(), src_str.end(), hash.begin(), hash.end());
     return toBase58(hash.data(), 30);
+}
+
+/*
+ The rowid of a model's ContactSearch or EventSearch row. FTS5 can only look a row up by rowid
+ or MATCH (the content_id column is UNINDEXED, so `WHERE content_id = ?` reads the whole table),
+ and the model's own rowid is no substitute because VACUUM renumbers it. Deriving the rowid from
+ the id means it never has to be stored. Two ids sharing one of 2^63 values is not a concern at
+ address-book scale; if it happened, INSERT OR REPLACE would leave one of them unsearchable.
+ */
+long long MailUtils::searchRowIdForId(const string & id)
+{
+    vector<unsigned char> hash(32);
+    picosha2::hash256(id.begin(), id.end(), hash.begin(), hash.end());
+    uint64_t value = 0;
+    for (int i = 0; i < 8; i++) {
+        value = (value << 8) | hash[i];
+    }
+    return (long long)(value & INT64_MAX);
 }
 
 #define SCHEMA_1_START_DATE 1518652800 // 2/15/2018
@@ -729,12 +862,14 @@ bool MailUtils::isVerboseLoggingEnabled() {
     return _verboseLogging;
 }
 
-class MailcoreSPDLogger : public ConnectionLogger {
-  public:
-    void log(string str) {
-        spdlog::get("logger")->info(str);
-    }
+// libetpan logs each 4 KB stream write, so a cap per record would still log a whole APPEND or
+// SMTP DATA and rotate the 5 MB log.
+static const size_t SENT_RUN_LOG_LIMIT = 4096;
 
+class MailcoreSPDLogger : public ConnectionLogger {
+    size_t _sentRunBytes = 0;
+
+  public:
     void log(void *sender, ConnectionLogType logType, Data *buffer) {
         string logTypeString{"unknown"};
         switch (logType)
@@ -767,7 +902,22 @@ class MailcoreSPDLogger : public ConnectionLogger {
         default:
             break;
         }
-        string msg = buffer != nullptr ? buffer->stringWithCharset("UTF-8")->UTF8Characters() : "";
+        string msg;
+        if (logType == ConnectionLogTypeSent) {
+            size_t logged = min(_sentRunBytes, SENT_RUN_LOG_LIMIT);
+            _sentRunBytes += buffer->length();
+            if (logged == SENT_RUN_LOG_LIMIT) {
+                return;
+            }
+            msg = buffer->stringWithCharset("UTF-8")->UTF8Characters();
+            msg.resize(min(msg.size(), SENT_RUN_LOG_LIMIT - logged));
+        } else {
+            if (_sentRunBytes > SENT_RUN_LOG_LIMIT) {
+                spdlog::get("logger")->info("sent [{} bytes not logged]", _sentRunBytes - SENT_RUN_LOG_LIMIT);
+            }
+            _sentRunBytes = 0;
+            msg = buffer != nullptr ? buffer->stringWithCharset("UTF-8")->UTF8Characters() : "";
+        }
         spdlog::get("logger")->info("{} {}", logTypeString, msg);
     }
 };
@@ -786,7 +936,29 @@ static string _tlsRejectionReason(mailcore::String * tlsErrorDescription) {
     return reason;
 }
 
-string MailUtils::tlsFailureAdvice(mailcore::ErrorCode err, mailcore::String * tlsErrorDescription, bool obsoleteTLSAllowed) {
+string MailUtils::certificateSHA256(Data * der) {
+    const unsigned char * bytes = (const unsigned char *) der->bytes();
+    return picosha2::hash256_hex_string(bytes, bytes + der->length());
+}
+
+static string _certificateFingerprintAdvice(Array * chain, String * acceptedSHA256) {
+    if (chain == nullptr || chain->count() == 0) {
+        return "";
+    }
+    string presented = MailUtils::certificateSHA256((Data *) chain->objectAtIndex(0));
+    string accepted = acceptedSHA256 != nullptr ? acceptedSHA256->lowercaseString()->UTF8Characters() : "";
+    string advice = "The server presented the certificate with SHA-256 fingerprint " + presented;
+    if (accepted != "" && accepted != presented) {
+        advice += ", not the certificate accepted for this account (" + accepted +
+                  "). The server's certificate has changed since it was accepted. ";
+    } else {
+        advice += ". ";
+    }
+    return advice;
+}
+
+static string _tlsFailureAdvice(mailcore::ErrorCode err, mailcore::String * tlsErrorDescription, bool obsoleteTLSAllowed,
+                                Array * certificateChain, String * acceptedCertificateSHA256) {
     string reason = _tlsRejectionReason(tlsErrorDescription);
 
     // A certificate rejection carries no TLS reason string: mailcore runs checkCertificate()
@@ -804,17 +976,18 @@ string MailUtils::tlsFailureAdvice(mailcore::ErrorCode err, mailcore::String * t
     if (err == mailcore::ErrorCertificate) {
         string advice = "Mailspring could not verify this server's certificate";
         advice += reason.empty() ? string(". ") : " (" + reason + "). ";
-        advice += "If it is self-signed or issued by a private certificate authority, install it in "
-                  "your operating system's trust store (Keychain Access on macOS, the Windows "
-                  "certificate store, or the system CA directory on Linux) and reconnect - on macOS "
-                  "it must also meet Apple's current requirements for TLS server certificates. "
-                  "\"Allow insecure SSL\" does not bypass certificate validation.";
+        advice += _certificateFingerprintAdvice(certificateChain, acceptedCertificateSHA256);
+        advice += "Reconnect the account to review the certificate and accept it. If it is self-signed "
+                  "or issued by a private certificate authority, you can instead install it in your "
+                  "operating system's trust store (Keychain Access on macOS, the Windows certificate "
+                  "store, or the system CA directory on Linux) - on macOS it must also meet Apple's "
+                  "current requirements for TLS server certificates.";
         return advice;
     }
 
     // Otherwise only speak up when negotiating the connection is what failed, and only when
-    // OpenSSL said why. Anything later - authentication above all - has its own cause, and a
-    // handshake reason recorded during a successful fallback would be a red herring.
+    // OpenSSL said why. Anything later - authentication above all - has its own cause. A
+    // successful connect() clears the reason, so a dropped connection afterwards has none.
     if (err != mailcore::ErrorConnection &&
         err != mailcore::ErrorTLSNotAvailable &&
         err != mailcore::ErrorStartTLSNotAvailable) {
@@ -831,6 +1004,16 @@ string MailUtils::tlsFailureAdvice(mailcore::ErrorCode err, mailcore::String * t
         advice += " Enabling \"Allow insecure SSL\" in this account's settings may allow Mailspring to connect.";
     }
     return advice;
+}
+
+string MailUtils::tlsFailureAdvice(mailcore::ErrorCode err, IMAPSession & session) {
+    return _tlsFailureAdvice(err, session.lastTLSErrorDescription(), session.isObsoleteTLSAllowed(),
+                             session.lastCertificateChain(), session.acceptedCertificateSHA256());
+}
+
+string MailUtils::tlsFailureAdvice(mailcore::ErrorCode err, SMTPSession & session) {
+    return _tlsFailureAdvice(err, session.lastTLSErrorDescription(), session.isObsoleteTLSAllowed(),
+                             session.lastCertificateChain(), session.acceptedCertificateSHA256());
 }
 
 void MailUtils::configureSessionForAccount(IMAPSession &session, shared_ptr<Account> account) {
@@ -862,16 +1045,18 @@ void MailUtils::configureSessionForAccount(IMAPSession &session, shared_ptr<Acco
     } else {
         session.setConnectionType(ConnectionType::ConnectionTypeClear);
     }
-    // Certificate validation stays enabled for every account, including this one: a
-    // self-signed certificate or a private internal CA belongs in the operating system
-    // trust store, which is where mailcore's check already looks (SecTrustEvaluate on
-    // macOS, the OpenSSL CA paths elsewhere), so the trust store is the allowlist and
-    // validation never has to be turned off. This option only lowers the OpenSSL handshake
-    // security level to 0, for undersized DH groups and legacy protocol versions. It does
-    // not weaken certificate validation, and on macOS it cannot reach it at all, because
-    // SecTrust is independent of OpenSSL. tlsFailureAdvice explains the rest to the user.
+    // Certificate validation stays enabled for every account: mailcore checks the chain
+    // against the operating system trust store (SecTrust on macOS, the CryptoAPI chain
+    // engine on Windows, the OpenSSL CA paths on Linux) and the hostname against its
+    // subjectAltNames. A certificate that fails is still used when it is exactly the one
+    // the user reviewed and accepted, such as ProtonMail Bridge's self-signed certificate.
+    // "Allow insecure SSL" only lowers the OpenSSL handshake security level to 0, for
+    // undersized DH groups and legacy protocol versions, and never weakens validation.
     if (account->IMAPAllowInsecureSSL()) {
         session.setObsoleteTLSAllowed(true);
+    }
+    if (account->IMAPCertificateSHA256() != "") {
+        session.setAcceptedCertificateSHA256(AS_MCSTR(account->IMAPCertificateSHA256()));
     }
 
     // iCloud's QRESYNC implementation has known issues: it returns malformed VANISHED
@@ -911,10 +1096,12 @@ void MailUtils::configureSessionForAccount(SMTPSession & session, shared_ptr<Acc
     } else {
         session.setConnectionType(ConnectionType::ConnectionTypeClear);
     }
-    // Certificate validation stays enabled here too; a self-signed certificate or private
-    // CA belongs in the operating system trust store. See the IMAP overload above.
+    // See the IMAP overload above.
     if (account->SMTPAllowInsecureSSL()) {
         session.setObsoleteTLSAllowed(true);
+    }
+    if (account->SMTPCertificateSHA256() != "") {
+        session.setAcceptedCertificateSHA256(AS_MCSTR(account->SMTPCertificateSHA256()));
     }
 
     if (_verboseLogging) {
@@ -944,18 +1131,29 @@ IMAPMessagesRequestKind MailUtils::messagesRequestKindFor(IndexSet * capabilitie
 
 std::mutex workerSleepMtx;
 std::condition_variable workerSleepCV;
+uint64_t workerWakes = 0;
+
+uint64_t MailUtils::workerWakeGeneration() {
+    lock_guard<mutex> lck(workerSleepMtx);
+    return workerWakes;
+}
 
 void MailUtils::sleepWorkerUntilWakeOrSec(int sec) {
+    sleepWorkerUntilWakeOrSec(sec, workerWakeGeneration());
+}
+
+void MailUtils::sleepWorkerUntilWakeOrSec(int sec, uint64_t sinceWake) {
     auto desiredTime = std::chrono::system_clock::now();
     desiredTime += chrono::milliseconds(sec * 1000);
     unique_lock<mutex> lck(workerSleepMtx);
-    workerSleepCV.wait_until(lck, desiredTime);
+    workerSleepCV.wait_until(lck, desiredTime, [&] { return workerWakes != sinceWake; });
 }
 
 void MailUtils::wakeAllWorkers() {
     // wake sync workers that sleep between cycles
     {
         lock_guard<mutex> lck(workerSleepMtx);
+        workerWakes += 1;
         workerSleepCV.notify_all();
     }
     

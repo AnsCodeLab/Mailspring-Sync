@@ -16,21 +16,28 @@
 #include <mutex>
 #include <condition_variable>
 #include "Account.hpp"
+#include "NetworkRequestUtils.hpp"
 #include "json.hpp"
 #include "spdlog/spdlog.h"
-#include "XOAuth2TokenCache.hpp"
 
 using namespace nlohmann;
 using namespace std;
 
+struct XOAuth2Parts {
+    string username;
+    string accessToken;
+    time_t expiryDate;
+};
+
 class XOAuth2TokenManager  {
-    XOAuth2TokenCache _cache;
+    map<string, XOAuth2Parts> _cache;
     mutex _cacheLock;
 
 public:
     XOAuth2TokenManager();
     ~XOAuth2TokenManager();
-    XOAuth2Parts partsForAccount(shared_ptr<Account> account, OAuthResource resource = OAuthResource::Mail);
+    XOAuth2Parts partsForAccount(shared_ptr<Account> account, OAuthTokenAudience audience = OAuthTokenAudience::Mail);
+    void invalidateTokenForAccount(shared_ptr<Account> account);
 };
 
 

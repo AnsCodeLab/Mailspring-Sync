@@ -117,6 +117,27 @@ bool placementIsCurrent(const optional<Placement> & p, const MessageAttributes &
     return p && MessageAttributesMatch(attributesOfPlacement(*p), reported);
 }
 
+/*
+ The thread's indexed body text with one message's text added, unless it is already there.
+ A message's body is fetched again after the cache purge (SyncWorker::cleanMessageCache), on
+ a need-bodies request, and by both workers when they race for new mail, so adding text
+ must be idempotent. Text indexed at SEARCH_BODY_LEGACY_LENGTH is extended in place.
+ */
+string threadSearchBodyWithText(const string & indexed, String * text) {
+    string chunk = text->substringToIndex(SEARCH_BODY_MAX_LENGTH)->UTF8Characters();
+    if (indexed.find(chunk) != string::npos) {
+        return indexed;
+    }
+    if (text->length() > SEARCH_BODY_LEGACY_LENGTH) {
+        string legacy = text->substringToIndex(SEARCH_BODY_LEGACY_LENGTH)->UTF8Characters();
+        size_t at = indexed.find(legacy);
+        if (at != string::npos) {
+            return string(indexed).replace(at, legacy.size(), chunk);
+        }
+    }
+    return indexed + " " + chunk;
+}
+
 } // namespace
 
 /*
@@ -231,7 +252,7 @@ shared_ptr<Message> MailProcessor::insertMessage(IMAPMessage * mMsg, Folder & fo
         transaction.commit();
     }
 
-    upsertContacts(msg.get());
+    upsertContacts(store, msg.get());
 
     return msg;
 }
@@ -552,8 +573,7 @@ void MailProcessor::retrievedMessageBody(Message * message, MessageParser * pars
 
 
 bool MailProcessor::retrievedFileData(File * file, Data * data) {
-    string root = MailUtils::getEnvUTF8("CONFIG_DIR_PATH") + FS_PATH_SEP + "files";
-    string path = MailUtils::pathForFile(root, file, true);
+    string path = MailUtils::pathForFile(MailUtils::filesRootPath(), file, true);
 #ifdef _MSC_VER
     wstring_convert<codecvt_utf8<wchar_t>, wchar_t> convert;
     return (data->writeToFile(AS_WIDE_MCSTR(convert.from_bytes(path))) == ErrorNone);
@@ -759,7 +779,7 @@ void MailProcessor::appendToThreadSearchContent(Thread * thread, Message * messa
     }
     
     if (bodyToAppendOrNull != nullptr) {
-        body = body + " " + bodyToAppendOrNull->substringToIndex(5000)->UTF8Characters();
+        body = threadSearchBodyWithText(body, bodyToAppendOrNull);
     }
     
     if (thread->searchRowId()) {
@@ -820,27 +840,43 @@ void MailProcessor::upsertThreadReferences(string threadId, string accountId, st
     }
 }
 
-void MailProcessor::upsertContacts(Message * message) {
-    // As of Mailspring 1.7, we no longer keep around Contacts that you've never
-    // sent email to. We actually never really did anything with these.
-    if (!message->isSentByUser(store)) {
+/*
+ Counts a message for the found-in-mail contacts in its From, To and Cc, creating the ones
+ not yet in the database. Contacts are whoever the user corresponds with, not only whoever
+ they write to: the composer must complete the address of someone who has only ever written
+ to the user, or been copied beside them, and Contact::countMessage ranks the two kinds.
+ Drafts, mail that is only in spam or trash, and mass mail (more than 25 addresses) count for
+ nothing, and neither does a relay or reply-token address in received mail
+ (MailUtils::isAutomatedSender) or an address contactKeyForEmail refuses.
+ */
+void MailProcessor::upsertContacts(MailStore * store, Message * message) {
+    // A transaction of its own that emits no deltas: the client does not need to be told
+    // about contact changes.
+    MailStoreTransaction transaction{store, "insertMessage:contacts"};
+    countContactsInOpenTransaction(store, message);
+    store->unsafeEraseTransactionDeltas();
+    transaction.commit();
+}
+
+void MailProcessor::countContactsInOpenTransaction(MailStore * store, Message * message) {
+    if (message->isDraft() || !message->inAllMail(store)) {
         return;
     }
-    
+    bool sentByUser = message->isSentByUser(store);
+
+    // Received mail brings relays and reply tokens the user would never write to; what the
+    // user chose to write to counts, as long as contactKeyForEmail accepts it.
     map<string, json> byEmail{};
-    for (auto & c : message->to()) {
-        if (c.count("email")) {
-            byEmail[MailUtils::contactKeyForEmail(c["email"].get<string>())] = c;
-        }
-    }
-    for (auto & c : message->cc()) {
-        if (c.count("email")) {
-            byEmail[MailUtils::contactKeyForEmail(c["email"].get<string>())] = c;
-        }
-    }
-    for (auto & c : message->from()) {
-        if (c.count("email")) {
-            byEmail[MailUtils::contactKeyForEmail(c["email"].get<string>())] = c;
+    for (auto * participants : {&message->to(), &message->cc(), &message->from()}) {
+        for (auto & c : *participants) {
+            if (!c.count("email")) {
+                continue;
+            }
+            const string email = c["email"].get<string>();
+            if (!sentByUser && MailUtils::isAutomatedSender(c.count("name") ? c["name"].get<string>() : "", email)) {
+                continue;
+            }
+            byEmail[MailUtils::contactKeyForEmail(email)] = c;
         }
     }
     
@@ -849,6 +885,14 @@ void MailProcessor::upsertContacts(Message * message) {
         byEmail.erase("");
     }
     
+    // "Mailspring Team" is used in the welcome email sent from the user's own address.
+    // Its name must not become the name of the user's own contact.
+    auto isWelcomeEmailSender = [](json & c) {
+        string name = c.count("name") ? c["name"].get<string>() : "";
+        string email = c.count("email") ? c["email"].get<string>() : "";
+        return name == "Mailspring Team" && email.find("@getmailspring.com") == string::npos;
+    };
+
     vector<string> emails{};
     for (auto const& imap: byEmail) {
         emails.push_back(imap.first);
@@ -858,43 +902,39 @@ void MailProcessor::upsertContacts(Message * message) {
         // I think it's safe to say mass emails shouldn't create contacts.
         return;
     }
+
+    Query query = Query().equal("email", emails).equal("source", CONTACT_SOURCE_MAIL);
+    auto results = store->findAll<Contact>(query);
+
+    for (auto & result : results) {
+        bool changed = result->countMessage(sentByUser);
+        // A later message can supply the name an earlier header lacked.
+        auto header = byEmail.find(result->email());
+        if (result->name() == "" && header != byEmail.end() && !isWelcomeEmailSender(header->second)) {
+            string name = header->second.count("name") ? header->second["name"].get<string>() : "";
+            name = MailUtils::contactNameFromHeader(name, result->email());
+            if (name != "") {
+                result->setName(name);
+                changed = true;
+            }
+        }
+        if (changed) {
+            store->save(result.get());
+        }
+        byEmail.erase(result->email());
+    }
     
-    {
-        // Index contacts for autocomplete. We do this separately in a transaction that does not
-        // emit any deltas, since the client doesn't need to be bothered with contacts changes.
-        MailStoreTransaction transaction{store, "insertMessage:contacts"};
-
-        Query query = Query().equal("email", emails).equal("source", CONTACT_SOURCE_MAIL);
-        auto results = store->findAll<Contact>(query);
-        
-        // update refcounts of existing items if this is a sent message
-        for (auto & result : results) {
-            if (result->refs() < CONTACT_MAX_REFS) {
-                result->incrementRefs();
-                store->save(result.get());
-            }
-            byEmail.erase(result->email());
+    // insert remaining items (contacts not yet in the database)
+    for (auto & result : byEmail) {
+        if (isWelcomeEmailSender(result.second)) {
+            continue;
         }
-        
-        // insert remaining items (contacts not yet in the database)
-        for (auto & result : byEmail) {
-            string name = result.second.count("name") ? result.second["name"].get<string>() : "";
-            string email = result.second.count("email") ? result.second["email"].get<string>() : "";
+        string name = result.second.count("name") ? result.second["name"].get<string>() : "";
+        string email = result.second.count("email") ? result.second["email"].get<string>() : "";
 
-            // "Mailspring Team" is used in the welcome email sent from the user's own address.
-            // Skip creating the contact to avoid saving the wrong display name.
-            if (name == "Mailspring Team" && email.find("@getmailspring.com") == string::npos) {
-                continue;
-            }
-
-            auto c = make_shared<Contact>(result.first, message->accountId(), result.first, 0, CONTACT_SOURCE_MAIL);
-            c->setName(name);
-            c->incrementRefs();
-            store->save(c.get());
-        }
-        
-        store->unsafeEraseTransactionDeltas();
-        transaction.commit();
+        auto c = make_shared<Contact>(result.first, message->accountId(), result.first, 0, CONTACT_SOURCE_MAIL);
+        c->setName(MailUtils::contactNameFromHeader(name, email));
+        c->countMessage(sentByUser);
+        store->save(c.get());
     }
 }
-

@@ -53,6 +53,28 @@ static string MAILSPRING_FOLDER_PREFIX_V2 = "Mailspring";
 // How long after a send a later copy in Sent is taken to be the server's late copy of it.
 #define SENT_COPY_CLEANUP_WINDOW    (30 * 60)
 
+// How much of each message's text ThreadSearch.body holds, in UTF-16 code units as mailcore
+// counts them. Existing databases also hold text indexed at SEARCH_BODY_LEGACY_LENGTH, which
+// MailProcessor::appendToThreadSearchContent extends in place when the body is fetched again.
+#define SEARCH_BODY_MAX_LENGTH      15000
+#define SEARCH_BODY_LEGACY_LENGTH   5000
+
+// Microsoft Graph documents a 4 MB request limit. A message is uploaded as base64 MIME, so
+// attachments are moved out of it until it fits and added to the draft one request each: in
+// one POST below 3 MB, otherwise through an upload session, whose chunks must be multiples of
+// 320 KiB. https://learn.microsoft.com/en-us/graph/outlook-large-attachments
+//
+// Observed on outlook.com and Exchange Online (2026-10-22), GRAPH_MAX_REQUEST_BYTES is very
+// conservative: drafts were created from base64 MIME of up to 20 MB, and refused with
+// ErrorMessageSizeExceeded at 36 MB. A 2,999,999-byte attachment POST (a 4,000,130-byte
+// request) and upload sessions for 1 MB files both succeeded. Moving attachments out is still
+// what lets a message reach the client's 25 MB attachment limit: base64 MIME of 25 MB of
+// attachments is about 45 MB. Exchange also throttles each app at roughly 150 MB uploaded
+// per mailbox per 5 minutes (429 ApplicationThrottled, "IncomingBytes limit").
+#define GRAPH_MAX_REQUEST_BYTES         (3500 * 1024)
+#define GRAPH_MIN_UPLOAD_SESSION_BYTES  3000000
+#define GRAPH_UPLOAD_CHUNK_BYTES        (10 * 320 * 1024)
+
 static vector<string> ACCOUNT_RESET_QUERIES = {
     "DELETE FROM `ThreadCounts` WHERE `categoryId` IN (SELECT id FROM `Folder` WHERE `accountId` = ?)",
     "DELETE FROM `ThreadCounts` WHERE `categoryId` IN (SELECT id FROM `Label` WHERE `accountId` = ?)",
@@ -61,6 +83,7 @@ static vector<string> ACCOUNT_RESET_QUERIES = {
     "DELETE FROM `ThreadReference` WHERE `accountId` = ?",
     "DELETE FROM `Thread` WHERE `accountId` = ?",
     "DELETE FROM `File` WHERE `accountId` = ?",
+    "DELETE FROM `EventSearch` WHERE `content_id` IN (SELECT id FROM `Event` WHERE `accountId` = ?)",
     "DELETE FROM `Event` WHERE `accountId` = ?",
     "DELETE FROM `Label` WHERE `accountId` = ?",
     "DELETE FROM `MessageBody` WHERE `id` IN (SELECT id FROM `Message` WHERE `accountId` = ?)",
@@ -139,7 +162,7 @@ static vector<string> V1_SETUP_QUERIES = {
         "threadId VARCHAR(42),"
         "accountId VARCHAR(8),"
         "headerMessageId VARCHAR(255),"
-        "PRIMARY KEY (threadId, accountId, headerMessageId))",
+        "PRIMARY KEY (accountId, headerMessageId, threadId)) WITHOUT ROWID",
                                                 
     "CREATE TABLE IF NOT EXISTS ThreadCategory ("
         "id VARCHAR(40),"
@@ -150,7 +173,6 @@ static vector<string> V1_SETUP_QUERIES = {
         "lastMessageSentTimestamp DATETIME,"
         "PRIMARY KEY (id, value))",
     
-    "CREATE INDEX IF NOT EXISTS `ThreadCategory_id` ON `ThreadCategory` (`id` ASC)",
     "CREATE UNIQUE INDEX IF NOT EXISTS `ThreadCategory_val_id` ON `ThreadCategory` (`value` ASC, `id` ASC)",
     "CREATE INDEX IF NOT EXISTS ThreadListCategoryIndex ON `ThreadCategory` (lastMessageReceivedTimestamp DESC, value, inAllMail, unread, id)",
     "CREATE INDEX IF NOT EXISTS ThreadListCategorySentIndex ON `ThreadCategory` (lastMessageSentTimestamp DESC, value, inAllMail, unread, id)",
@@ -189,7 +211,6 @@ static vector<string> V1_SETUP_QUERIES = {
     "CREATE TABLE IF NOT EXISTS `DetatchedPluginMetadata` (objectId VARCHAR(40), objectType VARCHAR(15), accountId VARCHAR(8), pluginId VARCHAR(40), value BLOB, version INTEGER, PRIMARY KEY (`objectId`, `accountId`, `pluginId`))",
 
     "CREATE TABLE IF NOT EXISTS `MessageBody` (id VARCHAR(40) PRIMARY KEY, `value` TEXT)",
-    "CREATE UNIQUE INDEX IF NOT EXISTS MessageBodyIndex ON MessageBody(id)",
     
     "CREATE TABLE IF NOT EXISTS `Contact` (id VARCHAR(40) PRIMARY KEY, data BLOB, accountId VARCHAR(8), email TEXT, version INTEGER, refs INTEGER DEFAULT 0)",
     "CREATE INDEX IF NOT EXISTS ContactEmailIndex ON Contact(email)",
@@ -343,6 +364,35 @@ static vector<string> V10_INDEX_QUERIES = {
     "CREATE INDEX IF NOT EXISTS MessageListDateIndex ON Message (accountId, date DESC)",
 };
 
+// V14 upgrade of an existing database (a fresh one gets these shapes from V1).
+// - ThreadReference is keyed for its one lookup, MailProcessor's "which thread holds any of
+//   these Message-IDs in this account". Keyed by threadId first, that lookup read every row.
+// - ThreadReference becomes WITHOUT ROWID: its primary key was a second b-tree holding every
+//   column again (61 MB -> 33 MB for 253k references). ThreadCategory stays a rowid table:
+//   the client's thread lists find rows through ThreadCategory_val_id, and fetching each row
+//   by its text primary key instead of a rowid made the unified Inbox query twice as slow.
+// - ThreadCategory_id and MessageBodyIndex duplicated their table's primary key.
+// - ContactSearch and EventSearch are rebuilt by MailStore::_rekeySearchTable under rowids
+//   derived from the model id (MailUtils::searchRowIdForId); these are their V1 definitions.
+// ThreadReference rows are copied in key order so its new b-tree is written sequentially.
+static vector<string> V14_UPGRADE_QUERIES = {
+    "CREATE TABLE ThreadReference_v14 ("
+        "threadId VARCHAR(42),"
+        "accountId VARCHAR(8),"
+        "headerMessageId VARCHAR(255),"
+        "PRIMARY KEY (accountId, headerMessageId, threadId)) WITHOUT ROWID",
+    "INSERT OR IGNORE INTO ThreadReference_v14 (threadId, accountId, headerMessageId) "
+    "SELECT threadId, accountId, headerMessageId FROM ThreadReference ORDER BY accountId, headerMessageId, threadId",
+    "DROP TABLE ThreadReference",
+    "ALTER TABLE ThreadReference_v14 RENAME TO ThreadReference",
+
+    "DROP INDEX IF EXISTS `ThreadCategory_id`",
+    "DROP INDEX IF EXISTS MessageBodyIndex",
+
+    "CREATE VIRTUAL TABLE ContactSearch_v14 USING fts5(tokenize = 'porter unicode61', content_id UNINDEXED, content)",
+    "CREATE VIRTUAL TABLE EventSearch_v14 USING fts5(tokenize = 'porter unicode61', content_id UNINDEXED, title, description, location, participants)",
+};
+
 static map<string, string> COMMON_FOLDER_NAMES = {
     {"gel\xc3\xb6scht", "trash"},
     {"papierkorb", "trash"},
@@ -410,6 +460,32 @@ static map<string, string> COMMON_FOLDER_NAMES = {
 
     {"Mailspring/Snoozed", "snoozed"},
     {"Mailspring.Snoozed", "snoozed"},
+};
+
+/*
+ Gmail's system mailboxes: the role each takes, the attribute LIST marks it with (RFC 6154, as
+ mailcore reads it), and the name X-GM-LABELS gives it on a message, empty for All Mail, which
+ is never a label. Gmail fixes both spellings (developers.google.com/gmail/imap/imap-extensions)
+ and they differ: LIST says \Drafts and \Flagged where a message says \Draft and \Starred.
+ On a Gmail account these are the only roles the server gives, to Labels and to messages alike:
+ a user label called "Sent Items" has none, and a message keeps \Sent while the user hides Sent
+ Mail from IMAP. INBOX carries no attribute; RFC 3501 reserves its name.
+ */
+struct GmailSystemMailbox {
+    string role;
+    int listFlag;
+    string xgmLabel;
+};
+
+static vector<GmailSystemMailbox> GMAIL_SYSTEM_MAILBOXES = {
+    {"inbox", mailcore::IMAPFolderFlagInbox, "\\Inbox"},
+    {"sent", mailcore::IMAPFolderFlagSentMail, "\\Sent"},
+    {"drafts", mailcore::IMAPFolderFlagDrafts, "\\Draft"},
+    {"important", mailcore::IMAPFolderFlagImportant, "\\Important"},
+    {"starred", mailcore::IMAPFolderFlagStarred, "\\Starred"},
+    {"all", mailcore::IMAPFolderFlagAll, ""},
+    {"spam", mailcore::IMAPFolderFlagSpam, "\\Spam"},
+    {"trash", mailcore::IMAPFolderFlagTrash, "\\Trash"},
 };
 
 static map<int, string> LibEtPanCodeToTypeMap = {

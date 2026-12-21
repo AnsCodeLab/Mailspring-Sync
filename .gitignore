@@ -21,6 +21,8 @@ CMakeFiles/
 Makefile
 cmake_install.cmake
 /mailsync
+/vcard_test
+/icalendar_test
 /Vendor/mailcore2/build/
 
 # Local build prefix for vendored libetpan (see BUILDING.md)

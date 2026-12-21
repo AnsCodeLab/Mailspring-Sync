@@ -55,6 +55,10 @@ class Server(ABC):
         """Keyword arguments for harness.mailsync.account_json."""
         return dict(imap_host=self.host, imap_port=self.port, username=self.username, password=self.password)
 
+    def engine_env(self) -> dict:
+        """Environment the engine needs to reach endpoints this server provides besides IMAP."""
+        return {}
+
     # -- population / mutation
     @abstractmethod
     def create_mailbox(self, name: str, special_use: Optional[str] = None): ...
@@ -96,6 +100,13 @@ class Server(ABC):
 
     def drop_connections(self):
         raise NotImplementedError(f"{self.kind} cannot drop connections")
+
+    def clear_hooks(self):
+        """Disarm every hook `at` armed. Only the fake has hooks."""
+
+    def index(self):
+        """Bring the search index up to date with the mail appended so far. A server that
+        searches by scanning, or indexes on delivery, has nothing to do."""
 
     # -- observation
     def truth(self) -> Truth:

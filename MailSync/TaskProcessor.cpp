@@ -17,8 +17,10 @@
 #include "Message.hpp"
 #include "MailUtils.hpp"
 #include "DAVWorker.hpp"
+#include "MicrosoftCalendarWorker.hpp"
 #include "DAVUtils.hpp"
 #include "GoogleContactsWorker.hpp"
+#include "MicrosoftContactsWorker.hpp"
 #include "File.hpp"
 #include "ContactGroup.hpp"
 #include "Event.hpp"
@@ -27,6 +29,8 @@
 #include "ProgressCollectors.hpp"
 #include "SyncException.hpp"
 #include "NetworkRequestUtils.hpp"
+#include "XOAuth2TokenManager.hpp"
+#include "strlib.h"
 
 #include <sstream>
 #include <algorithm>
@@ -35,7 +39,9 @@
 #include <exception>
 #include <iomanip>
 #include <thread>
+#include <filesystem>
 #include <chrono>
+#include <mutex>
 
 #if defined(_MSC_VER)
 #include <direct.h>
@@ -65,14 +71,6 @@ static void setFileModificationTime(const string & filepath, time_t timestamp) {
     times[1].tv_usec = 0;
     utimes(filepath.c_str(), times);
 #endif
-}
-
-// Event writes go to CalDAV; calendars synced through Microsoft Graph are read-only for now.
-// Failing in the local phase keeps an unsyncable event from being saved in the first place.
-static void rejectEventWriteForGraphCalendar(shared_ptr<Account> account) {
-    if (ProviderUsesGraphCalendar(account->provider())) {
-        throw SyncException("calendar-read-only", "Editing calendar events is not supported yet for Microsoft 365 accounts.", false);
-    }
 }
 
 struct PlacementMove {
@@ -1265,7 +1263,10 @@ void TaskProcessor::performRemoteChangeOnMessages(Task * task, bool isMove, Remo
                 clientVisibleChange = true;
             }
 
-            int suc = safe->syncUnsavedChanges() - 1;
+            // performRemote re-inflates the task's threads, so a message that joined one after
+            // performLocal is released here without having been locked. Below zero, the counter
+            // would never return to 0 and the message's next task would leave syncedAt 24h ahead.
+            int suc = std::max(0, safe->syncUnsavedChanges() - 1);
             safe->setSyncUnsavedChanges(suc);
             if (suc == 0) {
                 safe->setSyncedAt(time(0));
@@ -1451,6 +1452,24 @@ void TaskProcessor::performRemoteDestroyDraft(Task * task) {
     }
 }
 
+// The service the account's address book syncs with, which is its contacts' `source`.
+static string _contactSource(shared_ptr<Account> account) {
+    if (account->provider() == "gmail") {
+        return GOOGLE_SYNC_SOURCE;
+    }
+    if (account->syncsContactsViaGraph()) {
+        return GRAPH_SYNC_SOURCE;
+    }
+    return CARDDAV_SYNC_SOURCE;
+}
+
+// Outlook's contact lists aren't in Graph's API, so Graph accounts have no contact groups.
+static void _refuseGraphContactGroups(shared_ptr<Account> account) {
+    if (_contactSource(account) == GRAPH_SYNC_SOURCE) {
+        throw SyncException("unsupported", "Contact groups aren't available for Microsoft accounts.", false);
+    }
+}
+
 void TaskProcessor::performLocalDestroyContact(Task * task) {
     vector<string> contactIds {};
     for (json & c : task->data()["contacts"]) {
@@ -1460,6 +1479,13 @@ void TaskProcessor::performLocalDestroyContact(Task * task) {
     {
         MailStoreTransaction transaction{store, "performLocalDestroyContact"};
         auto deleted = store->findLargeSet<Contact>("id", contactIds);
+        if (_contactSource(account) == GRAPH_SYNC_SOURCE) {
+            vector<string> graphIds {};
+            for (auto & c : deleted) {
+                graphIds.push_back(JSONString(c->info(), "id"));
+            }
+            MicrosoftContactsWorker::noteLocalChange(graphIds);
+        }
         for (auto & c : deleted) {
             c->setHidden(true);
             store->save(c.get());
@@ -1474,11 +1500,33 @@ void TaskProcessor::performRemoteDestroyContact(Task * task) {
         contactIds.push_back(c["id"].get<string>());
     }
 
-    if (account->provider() == "gmail") {
+    string source = _contactSource(account);
+    if (source == GOOGLE_SYNC_SOURCE) {
         auto deleted = store->findLargeSet<Contact>("id", contactIds);
         auto gpeople = make_shared<GoogleContactsWorker>(account);
         for (auto & contact : deleted) {
             gpeople->deleteContact(contact);
+        }
+    } else if (source == GRAPH_SYNC_SOURCE) {
+        auto deleted = store->findLargeSet<Contact>("id", contactIds);
+        MicrosoftContactsWorker graph(account);
+        // One contact Graph refuses doesn't keep the rest from being deleted; the first failure is the task's.
+        std::exception_ptr failure = nullptr;
+        for (auto & contact : deleted) {
+            // Another account's Graph id means nothing to this mailbox (a 404, read as already deleted).
+            if (contact->source() != GRAPH_SYNC_SOURCE || contact->accountId() != account->id()) {
+                continue;
+            }
+            try {
+                graph.deleteContact(contact);
+            } catch (SyncException &) {
+                if (!failure) {
+                    failure = std::current_exception();
+                }
+            }
+        }
+        if (failure) {
+            std::rethrow_exception(failure);
         }
     } else {
 
@@ -1494,6 +1542,7 @@ void TaskProcessor::performLocalSyncbackContactGroup(Task * task) {
     string id = task->data()["group"].count("id") ? task->data()["group"]["id"].get<string>() : "";
     string name = task->data()["group"]["name"].get<string>();
     shared_ptr<ContactBook> book = store->find<ContactBook>(Query().equal("accountId", account->id()));
+    _refuseGraphContactGroups(account);
 
     if (account->provider() == "gmail") {
         // Create or update ContactGroup
@@ -1577,7 +1626,8 @@ void TaskProcessor::performLocalDestroyContactGroup(Task * task) {
     string id = task->data()["group"]["id"].get<string>();
     auto deleted = store->find<ContactGroup>(Query().equal("id", id));
     if (!deleted) return;
-    
+    _refuseGraphContactGroups(account);
+
     if (account->provider() == "gmail") {
         task->data()["googleResourceName"] = deleted->googleResourceName();
         store->save(task);
@@ -1610,10 +1660,10 @@ void TaskProcessor::performLocalChangeContactGroupMembership(Task * task) {
     for (json & c : task->data()["contacts"]) {
         contactIds.push_back(c["id"].get<string>());
     }
-    auto contacts = store->findLargeSet<Contact>("id", contactIds);
     auto direction = task->data()["direction"].get<string>();
     auto groupId = task->data()["group"]["id"].get<string>();
-    
+    _refuseGraphContactGroups(account);
+
     if (account->provider() == "gmail") {
         auto group = store->find<ContactGroup>(Query().equal("id", groupId));
         auto groupMemberIds = group->getMembers(store);
@@ -1628,6 +1678,8 @@ void TaskProcessor::performLocalChangeContactGroupMembership(Task * task) {
         group->syncMembers(store, groupMemberIds);
 
     } else {
+        // Note: loaded here, not above: findLargeSet empties contactIds, which the gmail branch reads.
+        auto contacts = store->findLargeSet<Contact>("id", contactIds);
         auto contactForGroup = store->find<Contact>(Query().equal("id", groupId).equal("accountId", account->id()));
        
         contactForGroup->mutateCardInInfo([&](shared_ptr<VCard> card) {
@@ -1669,7 +1721,7 @@ void TaskProcessor::performRemoteChangeContactGroupMembership(Task * task) {
 
 void TaskProcessor::performLocalSyncbackContact(Task * task) {
     auto clientside = make_shared<Contact>(task->data()["contact"]);
-    auto source = account->provider() == "gmail" ? GOOGLE_SYNC_SOURCE : CARDDAV_SYNC_SOURCE;
+    auto source = _contactSource(account);
     if (clientside->source() != "" && clientside->source() != source) {
         logger->error("performLocalSyncbackContact: Client picked incorrect source for new contact: {} != {}", source, clientside->source());
         return;
@@ -1678,6 +1730,15 @@ void TaskProcessor::performLocalSyncbackContact(Task * task) {
     auto local = task->data()["contact"].count("id")
         ? store->find<Contact>(Query().equal("id", clientside->id()))
         : make_shared<Contact>(MailUtils::idRandomlyGenerated(), account->id(), "", CONTACT_MAX_REFS, source);
+    if (local == nullptr) {
+        throw SyncException("not-found", "Contact not found for syncback", false);
+    }
+    if (source == GRAPH_SYNC_SOURCE) {
+        // Graph takes an edit as the fields it changed: performRemote compares the client's
+        // contact with the one the row held, which is replaced below.
+        task->data()["previousInfo"] = local->info();
+        MicrosoftContactsWorker::noteLocalChange({JSONString(local->info(), "id")});
+    }
 
     // Note: The client may not be aware of all of the key/value pairs we store in contact JSON,
     // so it's JSON in the task may omit some properties. To make sure we don't damage the
@@ -1702,9 +1763,14 @@ void TaskProcessor::performRemoteSyncbackContact(Task * task) {
         return;
     }
 
-    if (account->provider() == "gmail") {
+    string source = _contactSource(account);
+    if (source == GOOGLE_SYNC_SOURCE) {
         auto gpeople = make_shared<GoogleContactsWorker>(account);
         gpeople->upsertContact(contact);
+    } else if (source == GRAPH_SYNC_SOURCE) {
+        // The edit comes from the task, not the row: a sync pass may have stored Graph's copy over it.
+        MicrosoftContactsWorker(account).upsertContact(contact, task->data()["contact"]["info"],
+                                                       task->data().value("previousInfo", json::object()));
     } else {
         auto dav = make_shared<DAVWorker>(account);
         dav->writeAndResyncContact(contact);
@@ -1712,13 +1778,31 @@ void TaskProcessor::performRemoteSyncbackContact(Task * task) {
 }
 
 
+// Graph takes an edit as the fields it changed, not as a resource: performRemote compares the
+// client's ICS with the one the row held, which the local phase is about to replace.
+static void _keepPreviousIcs(shared_ptr<Account> account, Task * task, Event * existing) {
+    if (account->syncsCalendarsViaGraph()) {
+        task->data()["previousIcs"] = existing->icsData();
+    }
+}
+
+// A Graph create gives the event Graph's UID, and with it a new row id. Tasks the client queued
+// before then, or built from the event it held, still carry the old id.
+static std::mutex replacedEventIdsMtx;
+static map<string, string> replacedEventIds;
+
+static string _currentEventId(const string & id) {
+    lock_guard<mutex> lock(replacedEventIdsMtx);
+    auto it = replacedEventIds.find(id);
+    return it == replacedEventIds.end() ? id : it->second;
+}
+
 void TaskProcessor::performLocalSyncbackEvent(Task * task) {
-    rejectEventWriteForGraphCalendar(account);
     json & eventJSON = task->data()["event"];
     string calendarId = task->data()["calendarId"].get<string>();
 
     // Check if event already exists
-    string eventId = eventJSON.count("id") ? eventJSON["id"].get<string>() : "";
+    string eventId = eventJSON.count("id") ? _currentEventId(eventJSON["id"].get<string>()) : "";
     shared_ptr<Event> existing = nullptr;
 
     if (eventId != "") {
@@ -1728,6 +1812,9 @@ void TaskProcessor::performLocalSyncbackEvent(Task * task) {
     if (existing) {
         // UPDATE: Merge client changes into existing event
         if (eventJSON.count("ics")) {
+            _keepPreviousIcs(account, task, existing.get());
+            // The server copy the edit was made on, which a sync can replace before the remote phase.
+            task->data()["baseEtag"] = existing->etag();
             existing->setIcsData(eventJSON["ics"].get<string>());
             // Re-parse ICS to update recurrence fields
             ICalendar cal(existing->icsData());
@@ -1749,7 +1836,7 @@ void TaskProcessor::performLocalSyncbackEvent(Task * task) {
                 }
 
                 existing->_data["rs"] = matchingEvent->DtStart.toUnix();
-                existing->_data["re"] = endOf(matchingEvent).toUnix();
+                existing->_data["re"] = endOf(matchingEvent);
                 existing->_data["icsuid"] = matchingEvent->UID;
                 existing->setRecurrenceId(matchingEvent->RecurrenceId);
                 existing->setStatus(matchingEvent->Status.empty() ? "CONFIRMED" : matchingEvent->Status);
@@ -1813,6 +1900,7 @@ void TaskProcessor::performLocalSyncbackEvent(Task * task) {
                                     "send the whole resource",
                                     false);
             }
+            _keepPreviousIcs(account, task, existing.get());
             existing->applyICSEventData(existing->etag(), existing->href(), icsData, icsEvent);
             store->save(existing.get());
             task->data()["event"]["id"] = existing->id();
@@ -1828,29 +1916,54 @@ void TaskProcessor::performLocalSyncbackEvent(Task * task) {
 }
 
 void TaskProcessor::performRemoteSyncbackEvent(Task * task) {
-    rejectEventWriteForGraphCalendar(account);
-    string eventId = task->data()["event"]["id"].get<string>();
+    // Graph takes an answer through the EventRSVPTask beside this one, which stores the outcome: a read-back
+    // here could show the meeting unanswered, and a declined meeting's rows may already be gone.
+    if (account->syncsCalendarsViaGraph() && task->data().count("rsvp")) {
+        logger->info("- Answer to event {} is left to its EventRSVPTask", task->data()["event"]["id"].get<string>());
+        return;
+    }
+
+    string eventId = _currentEventId(task->data()["event"]["id"].get<string>());
     auto event = store->find<Event>(Query().equal("id", eventId).equal("accountId", account->id()));
 
     if (event == nullptr) {
         throw SyncException("not-found", "Event not found for syncback", false);
     }
 
+    // An edit comes from its task: a sync, or an earlier task's read-back, can store the server's copy
+    // over the row after this task's local phase, as when Undo follows a move. A new event comes from
+    // its row, which neither replaces and which holds any edit made since.
+    string ics = event->href() == "" ? event->icsData() : task->data()["event"]["ics"].get<string>();
+
+    if (account->syncsCalendarsViaGraph()) {
+        string previousIcs = task->data().count("previousIcs") ? task->data()["previousIcs"].get<string>() : "";
+        string writtenId = MicrosoftCalendarWorker(account).writeEvent(event, previousIcs, ics);
+        if (writtenId != eventId) {
+            lock_guard<mutex> lock(replacedEventIdsMtx);
+            replacedEventIds[eventId] = writtenId;
+        }
+        task->data()["event"]["id"] = writtenId;
+        return;
+    }
     auto dav = make_shared<DAVWorker>(account);
-    dav->writeAndResyncEvent(event);
+    string baseEtag = task->data().count("baseEtag") ? task->data()["baseEtag"].get<string>() : event->etag();
+    // The address a new copy of an invitation was answered as can be one of the account's aliases.
+    set<string> ownAddresses{account->emailAddress()};
+    if (task->data().count("createdAnswer")) {
+        ownAddresses.insert(task->data()["createdAnswer"]["email"].get<string>());
+    }
+    dav->writeAndResyncEvent(event, ics, baseEtag, ownAddresses);
 }
 
 void TaskProcessor::performLocalDestroyEvent(Task * task) {
-    rejectEventWriteForGraphCalendar(account);
     // Rows go in performRemote once the server accepts: a refused DELETE leaves the ctag
     // unchanged, so no later sync would restore rows removed here.
 }
 
 void TaskProcessor::performRemoteDestroyEvent(Task * task) {
-    rejectEventWriteForGraphCalendar(account);
     vector<string> eventIds {};
     for (json & e : task->data()["events"]) {
-        eventIds.push_back(e["id"].get<string>());
+        eventIds.push_back(_currentEventId(e["id"].get<string>()));
     }
 
     // findLargeSet empties eventIds (MailUtils::chunksOfVector erases from it).
@@ -1862,12 +1975,19 @@ void TaskProcessor::performRemoteDestroyEvent(Task * task) {
                      events.size(), requested);
     }
 
-    auto dav = make_shared<DAVWorker>(account);
+    std::function<void(shared_ptr<Event>)> deleteEvent;
+    if (account->syncsCalendarsViaGraph()) {
+        auto graph = make_shared<MicrosoftCalendarWorker>(account);
+        deleteEvent = [graph](shared_ptr<Event> event) { graph->deleteEvent(event); };
+    } else {
+        auto dav = make_shared<DAVWorker>(account);
+        deleteEvent = [dav](shared_ptr<Event> event) { dav->deleteEvent(event); };
+    }
     // One failure must not strand the rest: this loop is the only thing that removes these rows.
     vector<SyncException> failures {};
     for (auto & event : events) {
         try {
-            dav->deleteEvent(event);
+            deleteEvent(event);
         } catch (SyncException & ex) {
             bool gone = ex.key.find("404") != string::npos || ex.key.find("410") != string::npos;
             // Gone from the server's own href is what was asked; from a guessed one, maybe not.
@@ -2002,18 +2122,97 @@ void TaskProcessor::performRemoteSyncbackMetadata(Task * task) {
     logger->info("Syncback of metadata {}:{} = {} succeeded.", id, pluginId, payload.dump());
 }
 
+/*
+ RFC 3501 6.3.4 leaves DELETE of a mailbox with children to the server: Cyrus refuses it
+ ("Mailbox has inferior hierarchical names"), and Dovecot removes the named mailbox's mail
+ but keeps its children under a \Noselect placeholder, orphans the sidebar can no longer
+ nest. The client shows the children under the folder the user deletes, so the subtree
+ goes: the children the server lists under it, deepest first, then the folder. A child that
+ holds a role (Trash, Sent, Snoozed...) is never deleted: the task fails before anything is.
+ Children are read from LIST, not the local rows, so ones not synced yet go too, and a rerun
+ after a partial failure finds only what is left. The local rows go with the next folder
+ sync, as for any folder that leaves the server.
+*/
 void TaskProcessor::performRemoteDestroyCategory(Task * task) {
     json & data = task->data();
     string accountId = task->accountId();
     string path = data["path"].get<string>();
     ErrorCode err = ErrorCode::ErrorNone;
-    
+
+    Array * remoteFolders = session->fetchAllFolders(&err);
+    if (err != ErrorNone) {
+        throw SyncException(err, "deleteFolder - fetchAllFolders");
+    }
+
+    // The folder's own delimiter says how its children are spelled ("Work/x", "INBOX.Work.x").
+    // NIL, or a folder the server does not list, has none.
+    char delimiter = 0;
+    for (unsigned int ii = 0; ii < remoteFolders->count(); ii++) {
+        IMAPFolder * remote = (IMAPFolder *)remoteFolders->objectAtIndex(ii);
+        if (string(remote->path()->UTF8Characters()) == path) {
+            delimiter = remote->delimiter();
+            break;
+        }
+    }
+
+    map<string, IMAPFolder *> children {};
+    if (delimiter != 0) {
+        string prefix = path + delimiter;
+        for (unsigned int ii = 0; ii < remoteFolders->count(); ii++) {
+            IMAPFolder * remote = (IMAPFolder *)remoteFolders->objectAtIndex(ii);
+            string remotePath = remote->path()->UTF8Characters();
+            if (remotePath.size() > prefix.size() && remotePath.compare(0, prefix.size(), prefix) == 0) {
+                children[remotePath] = remote;
+            }
+        }
+    }
+
+    if (!children.empty()) {
+        map<string, string> localRoles {};
+        for (auto & folder : store->findAll<Folder>(Query().equal("accountId", accountId))) {
+            localRoles[folder->path()] = folder->role();
+        }
+        for (auto & label : store->findAll<Label>(Query().equal("accountId", accountId))) {
+            localRoles[label->path()] = label->role();
+        }
+        for (auto & child : children) {
+            string role = localRoles.count(child.first) ? localRoles[child.first] : "";
+            if (role == "") {
+                role = MailUtils::roleForFolderViaFlags("", child.second);
+            }
+            if (role != "") {
+                throw SyncException("folder-has-role-children", "Nothing was deleted: '" + child.first + "' inside '" + path + "' is your " + role + " folder.", false);
+            }
+        }
+    }
+
+    // A child's path is longer than its parent's, so longest first is deepest first.
+    vector<string> order {};
+    for (auto & child : children) {
+        order.push_back(child.first);
+    }
+    sort(order.begin(), order.end(), [](const string & a, const string & b) { return a.size() > b.size(); });
+
+    for (auto & childPath : order) {
+        session->deleteFolder(AS_MCSTR(childPath), &err);
+        if (err != ErrorNone) {
+            // A \Noselect placeholder holds no mail, and the server may drop it by itself once
+            // its last child goes. If it is still there, the parent's DELETE below says so.
+            if (err == ErrorDelete && (children[childPath]->flags() & IMAPFolderFlagNoSelect)) {
+                logger->info("Deletion of placeholder '{}' failed; continuing.", childPath);
+                err = ErrorNone;
+                continue;
+            }
+            throw SyncException(err, "deleteFolder - child " + childPath);
+        }
+        logger->info("Deletion of folder/label '{}' (inside '{}') succeeded.", childPath, path);
+    }
+
     session->deleteFolder(AS_MCSTR(path), &err);
-    
     if (err != ErrorNone) {
         throw SyncException(err, "deleteFolder");
     }
-    
+
     logger->info("Deletion of folder/label '{}' succeeded.", path);
 }
 
@@ -2094,6 +2293,348 @@ void TaskProcessor::removeLateSentCopies(Folder & sent) {
     }
 }
 
+// Sending through Microsoft Graph
+//
+// Exchange Online can refuse SMTP AUTH for a whole tenant (5.7.139), so accounts that consented
+// to Graph Mail.Send send through Graph instead. The message is created as a draft from our own
+// MIME (so Message-ID, References and the body are exactly what SMTP would have sent), oversized
+// attachments are added to the draft separately, and the draft is sent. A composed draft is marked
+// delete-after-submit, so Exchange files no Sent Items copy and the engine APPENDs its own, as
+// it does for SMTP servers that keep none: that copy has the sender's `self` body, without the
+// tracking pixel and rewritten links recipients get.
+
+static size_t _base64Length(size_t length) {
+    return 4 * ((length + 2) / 3);
+}
+
+static string _mcString(String * value, string fallback = "") {
+    return (value != nullptr && value->length() > 0) ? string(value->UTF8Characters()) : fallback;
+}
+
+// Fetched for every request: the token is cached until a minute before it expires, and a slow
+// upload of large attachments can outlast one token.
+static string _graphAccessToken(shared_ptr<Account> account) {
+    try {
+        return SharedXOAuth2TokenManager()->partsForAccount(account, OAuthTokenAudience::MicrosoftGraphMail).accessToken;
+    } catch (SyncException & ex) {
+        if (ex.isOffline()) {
+            throw SyncException("send-failed", "ErrorConnection", false);
+        }
+        throw SyncException("send-failed", "Microsoft did not authorize sending. Reconnect this account in Preferences > Accounts. " + ex.debuginfo, false);
+    }
+}
+
+// Graph ids are base64 and may contain '/' and '+'.
+static string _graphMessageURL(const string & graphId) {
+    return MicrosoftGraphURL() + "/me/messages/" + URLEscape(graphId);
+}
+
+static void _throwGraphSendFailed(const string & step, const GraphResponse & resp, const string & advice = "") {
+    string description = GraphErrorDescription(resp);
+    spdlog::get("logger")->error("-X Microsoft Graph could not {} (HTTP {}): {}", step, resp.status, description);
+    throw SyncException("send-failed", "Microsoft could not " + step + ". " + advice + description, false);
+}
+
+static void _graphDeleteQuietly(shared_ptr<Account> account, const string & messageURL) {
+    try {
+        PerformGraphRequest("DELETE", messageURL, _graphAccessToken(account));
+    } catch (std::exception & ex) {
+        spdlog::get("logger")->warn("-- Could not delete the unsent Graph draft: {}", ex.what());
+    }
+}
+
+static void _graphAddAttachment(shared_ptr<Account> account, const string & messageURL, Attachment * a) {
+    Data * data = a->data();
+    string name = _mcString(a->filename(), "attachment");
+    json item = {
+        {"name", name},
+        {"contentType", _mcString(a->mimeType(), "application/octet-stream")},
+        {"isInline", a->isInlineAttachment()},
+    };
+    if (a->contentID() != nullptr) {
+        item["contentId"] = _mcString(a->contentID());
+    }
+
+    if (data->length() < GRAPH_MIN_UPLOAD_SESSION_BYTES) {
+        spdlog::get("logger")->info("-- Adding attachment {} ({} bytes) to the Graph draft", name, data->length());
+        item["@odata.type"] = "#microsoft.graph.fileAttachment";
+        item["contentBytes"] = MailUtils::toBase64(data->bytes(), data->length());
+        auto resp = PerformGraphRequest("POST", messageURL + "/attachments", _graphAccessToken(account), item.dump());
+        if (!resp.ok()) {
+            _throwGraphSendFailed("attach " + name, resp);
+        }
+        return;
+    }
+
+    spdlog::get("logger")->info("-- Uploading attachment {} ({} bytes) to the Graph draft", name, data->length());
+    item["attachmentType"] = "file";
+    item["size"] = data->length();
+    json payload = {{"AttachmentItem", item}};
+    auto session = PerformGraphRequest("POST", messageURL + "/attachments/createUploadSession", _graphAccessToken(account), payload.dump());
+    string uploadURL = JSONString(session.body, "uploadUrl");
+    if (!session.ok() || uploadURL.empty()) {
+        _throwGraphSendFailed("start uploading " + name, session);
+    }
+
+    size_t total = data->length();
+    for (size_t offset = 0; offset < total; offset += GRAPH_UPLOAD_CHUNK_BYTES) {
+        size_t length = (std::min)((size_t)GRAPH_UPLOAD_CHUNK_BYTES, total - offset);
+        string chunk(data->bytes() + offset, length);
+        string range = "Content-Range: bytes " + to_string(offset) + "-" + to_string(offset + length - 1) + "/" + to_string(total);
+        // The upload URL carries its own credential and rejects an Authorization header.
+        auto resp = PerformGraphRequest("PUT", uploadURL, "", chunk, "application/octet-stream", {range});
+        if (!resp.ok()) {
+            _throwGraphSendFailed("upload " + name, resp);
+        }
+    }
+}
+
+static json _graphRecipients(Array * addresses) {
+    json recipients = json::array();
+    for (unsigned int i = 0; i < addresses->count(); i ++) {
+        Address * a = (Address *)addresses->objectAtIndex(i);
+        recipients.push_back({{"emailAddress", {{"name", _mcString(a->displayName())}, {"address", _mcString(a->mailbox())}}}});
+    }
+    return recipients;
+}
+
+/*
+ Sets what the MIME cannot carry, in one PATCH before the draft is sent:
+ - `from`, when it differs: Exchange replaces a MIME From naming one of the mailbox's aliases with
+   its primary address, but keeps an alias set on the draft's `from` (outlook.com alias,
+   2026-10-22). An address the mailbox may not send as still fails with ErrorSendAsDenied.
+ - `bccRecipients`: the MIME has no Bcc header, which Graph does not document honoring and which
+   must never reach the other recipients.
+ - PidTagDeleteAfterSubmit (0x0E01), when asked, so Exchange deletes the message once it is
+   submitted instead of filing it in Sent Items, as EWS does for MessageDisposition SendOnly.
+   https://learn.microsoft.com/en-us/office/client-developer/outlook/mapi/pidtagdeleteaftersubmit-canonical-property
+*/
+static void _graphPrepareDraft(shared_ptr<Account> account, const string & messageURL, Address * from, Array * bcc, const json & created, bool deleteAfterSubmit) {
+    json payload = json::object();
+    if (deleteAfterSubmit) {
+        payload["singleValueExtendedProperties"] = {{{"id", "Boolean 0x0E01"}, {"value", "true"}}};
+    }
+    if (bcc->count() > 0) {
+        payload["bccRecipients"] = _graphRecipients(bcc);
+    }
+
+    string wanted = from != nullptr ? _mcString(from->mailbox()) : "";
+    string actual = JSONString(JSONObject(JSONObject(created, "from"), "emailAddress"), "address");
+    if (wanted != "" && !equalsIgnoreCase(wanted, actual)) {
+        spdlog::get("logger")->info("-- Graph changed From to {}, restoring {}", actual, wanted);
+        payload["from"] = {{"emailAddress", {{"name", _mcString(from->displayName())}, {"address", wanted}}}};
+    }
+    if (payload.empty()) {
+        return;
+    }
+
+    auto resp = PerformGraphRequest("PATCH", messageURL, _graphAccessToken(account), payload.dump());
+    if (!resp.ok()) {
+        _throwGraphSendFailed(payload.count("from") ? "send from " + wanted : "prepare the message", resp);
+    }
+}
+
+// Removes the largest attachments from the builder until its MIME fits in one Graph request,
+// and returns them. The builder is left without them.
+static vector<Attachment *> _detachAttachmentsForGraph(MessageBuilder & builder) {
+    vector<Attachment *> detached;
+    Array * attachments = Array::array();
+    attachments->addObjectsFromArray(builder.attachments());
+    Array * related = Array::array();
+    related->addObjectsFromArray(builder.relatedAttachments());
+
+    while (_base64Length(builder.data()->length()) > GRAPH_MAX_REQUEST_BYTES) {
+        Array * owner = nullptr;
+        Attachment * largest = nullptr;
+        for (Array * list : {attachments, related}) {
+            for (unsigned int i = 0; i < list->count(); i ++) {
+                Attachment * a = (Attachment *)list->objectAtIndex(i);
+                if (largest == nullptr || a->data()->length() > largest->data()->length()) {
+                    largest = a;
+                    owner = list;
+                }
+            }
+        }
+        if (largest == nullptr) {
+            break; // the body alone is too large; Graph's 413 will say so
+        }
+        detached.push_back(largest);
+        owner->removeObject(largest);
+        builder.setAttachments(attachments);
+        builder.setRelatedAttachments(related);
+    }
+    return detached;
+}
+
+// Whether a draft whose /send got no answer or a 5xx was submitted anyway: once Exchange accepts
+// it, the draft is deleted (delete-after-submit) or at least no longer a draft.
+static bool _graphDraftWasSubmitted(shared_ptr<Account> account, const string & messageURL) {
+    for (int delay : {1, 2, 4}) {
+        std::this_thread::sleep_for(std::chrono::seconds(delay));
+        try {
+            auto resp = PerformGraphRequest("GET", messageURL + "?$select=isDraft", _graphAccessToken(account));
+            if (resp.status == 404) {
+                return true;
+            }
+            if (resp.status == 200 && resp.body.is_object() && resp.body.value("isDraft", true) == false) {
+                return true;
+            }
+        } catch (std::exception & ex) {
+            spdlog::get("logger")->warn("-- Could not check whether the message was sent: {}", ex.what());
+        }
+    }
+    return false;
+}
+
+// Creates a Graph draft from `mime`, fills it and sends it. The MIME must not carry Bcc; `bcc` is
+// set on the draft instead.
+static void _sendMIMEViaGraph(shared_ptr<Account> account, Data * mime, Address * from, Array * bcc, const vector<Attachment *> & detached, bool deleteAfterSubmit) {
+    auto logger = spdlog::get("logger");
+    string token = _graphAccessToken(account);
+
+    logger->info("-- Creating Graph draft ({} bytes of MIME, {} attachments added separately)", mime->length(), detached.size());
+
+    string encoded = MailUtils::toBase64(mime->bytes(), mime->length());
+    auto created = PerformGraphRequest("POST", MicrosoftGraphURL() + "/me/messages", token, encoded, "text/plain");
+    string graphId = JSONString(created.body, "id");
+    if (created.status != 201 || graphId.empty()) {
+        _throwGraphSendFailed("create the message", created);
+    }
+    string messageURL = _graphMessageURL(graphId);
+
+    try {
+        _graphPrepareDraft(account, messageURL, from, bcc, created.body, deleteAfterSubmit);
+        for (Attachment * a : detached) {
+            _graphAddAttachment(account, messageURL, a);
+        }
+    } catch (...) {
+        _graphDeleteQuietly(account, messageURL);
+        throw;
+    }
+
+    string sendToken;
+    try {
+        sendToken = _graphAccessToken(account);
+    } catch (...) {
+        _graphDeleteQuietly(account, messageURL);
+        throw;
+    }
+
+    logger->info("-- Sending Graph draft");
+    GraphResponse sent;
+    string lostConnection;
+    try {
+        sent = PerformGraphRequest("POST", messageURL + "/send", sendToken, "", "application/json", {}, GraphRetry::ThrottledOnly);
+    } catch (SyncException & ex) {
+        lostConnection = ex.debuginfo.empty() ? ex.key : ex.debuginfo;
+    }
+    if (lostConnection.empty() && sent.ok()) {
+        return;
+    }
+    if (lostConnection.empty() && sent.status < 500) {
+        _graphDeleteQuietly(account, messageURL);
+        _throwGraphSendFailed("send the message", sent);
+    }
+
+    // No answer, or a 5xx: Exchange may have accepted the message anyway. A draft that is still
+    // a draft is left alone, since deleting it could cancel a submission in progress. The Sent
+    // folder cannot settle it: a message submitted after we stop looking leaves no copy there.
+    if (_graphDraftWasSubmitted(account, messageURL)) {
+        logger->info("-- Exchange accepted the message despite {}", lostConnection.empty() ? "HTTP " + to_string(sent.status) : "the lost connection");
+        return;
+    }
+    static const string UNCONFIRMED = "Microsoft did not confirm whether the message was sent, and it may still be delivered. Check with a recipient before sending it again. ";
+    if (!lostConnection.empty()) {
+        throw SyncException("send-failed", "The connection to Microsoft was lost while sending. " + UNCONFIRMED + lostConnection, false);
+    }
+    _throwGraphSendFailed("send the message", sent, UNCONFIRMED);
+}
+
+// Sends a composed draft through Graph. The builder's MIME must not carry Bcc.
+static void _sendViaGraph(shared_ptr<Account> account, MessageBuilder & builder, Array * bcc) {
+    vector<Attachment *> detached = _detachAttachmentsForGraph(builder);
+    _sendMIMEViaGraph(account, builder.data(), builder.header()->from(), bcc, detached, true);
+}
+
+/*
+To do multisend, we need to hit the SMTP gateway more than once. If one request fails we stop and
+mark the task as failed, but keep track of who got the message.
+*/
+static void _sendViaSMTP(shared_ptr<Account> account, MessageBuilder & builder, Data * messageDataForSent, json & perRecipientBodies, bool plaintext, bool multisend) {
+    auto logger = spdlog::get("logger");
+    ErrorCode err = ErrorNone;
+    SMTPSession smtp;
+    SMTPProgress sprogress;
+    MailUtils::configureSessionForAccount(smtp, account);
+    string succeeded;
+
+    if (multisend) {
+        logger->info("-- Sending customized message bodies to each recipient:");
+
+        for (json::iterator it = perRecipientBodies.begin(); it != perRecipientBodies.end(); ++it) {
+            if (it.key() == "self") {
+                continue;
+            }
+        
+            logger->info("--- Sending to {}", it.key());
+            if (plaintext) {
+                builder.setTextBody(AS_MCSTR(it.value().get<string>()));
+            } else {
+                builder.setHTMLBody(AS_MCSTR(it.value().get<string>()));
+            }
+            Address * to = Address::addressWithMailbox(AS_MCSTR(it.key()));
+            Data * messageData = builder.data();
+            smtp.sendMessage(builder.header()->from(), Array::arrayWithObject(to), messageData, &sprogress, &err);
+            if (err != ErrorNone) {
+                break;
+            }
+            succeeded += "\n - " + it.key();
+        }
+
+    } else {
+        logger->info("-- Sending a single message body to all recipients:");
+        smtp.sendMessage(messageDataForSent, &sprogress, &err);
+    }
+
+    if (err != ErrorNone) {
+        int e = smtp.lastLibetpanError();
+        string es = LibEtPanCodeToTypeMap.count(e) ? LibEtPanCodeToTypeMap[e] : to_string(e);
+        logger->info("-X An SMTP error occurred: {} LibEtPan code: {}", ErrorCodeToTypeMap[err], es);
+        string advice = MailUtils::tlsFailureAdvice(err, smtp);
+        if (advice != "") {
+            logger->error("-X {}", advice);
+        }
+        String * response = smtp.lastSMTPResponse();
+        if (succeeded.size() > 0) {
+            throw SyncException("send-partially-failed", ErrorCodeToTypeMap[err] + ":::" + succeeded, false);
+        } else if (response != nullptr && string(response->UTF8Characters()).find("5.7.139") != string::npos) {
+            // Exchange Online refuses SMTP AUTH for this tenant or mailbox (or under security
+            // defaults). Reconnecting the account switches it to Graph. https://aka.ms/smtp_auth_disabled
+            throw SyncException("smtp-auth-disabled", response->UTF8Characters(), false);
+        } else {
+            throw SyncException("send-failed", ErrorCodeToTypeMap[err], false);
+        }
+    }
+}
+
+// Polls the Sent folder for copies of a just-sent message, sleeping `delays` seconds before
+// each look, until `expected` copies are visible or the delays run out.
+static IndexSet * _waitForSentCopies(IMAPSession * session, String * sentPath, const string & headerMessageId, const vector<int> & delays, size_t expected) {
+    IndexSet * uids = IndexSet::indexSet();
+    for (int delay : delays) {
+        if (delay) {
+            spdlog::get("logger")->info("-- Found {} of {} copies. Sleeping {} to wait for sent folder to settle...", uids->count(), expected, delay);
+            std::this_thread::sleep_for(std::chrono::seconds(delay));
+        }
+        uids->removeAllIndexes();
+        session->findUIDsOfRecentHeaderMessageID(sentPath, AS_MCSTR(headerMessageId), uids);
+        if (uids->count() >= expected) {
+            break;
+        }
+    }
+    return uids;
+}
+
 void TaskProcessor::performRemoteSendDraft(Task * task) {
     AutoreleasePool pool;
     ErrorCode err = ErrorNone;
@@ -2123,12 +2664,20 @@ void TaskProcessor::performRemoteSendDraft(Task * task) {
     logger->info("- Sending draft {}", draft.headerMessageId());
 
     // find the sent folder: folder OR label
+    bool isGmail = session->storedCapabilities()->containsIndex(IMAPCapabilityGmail);
+    bool sentIsGmailAllMail = false;
     auto sent = store->find<Folder>(Query().equal("accountId", account->id()).equal("role", "sent"));
     if (sent == nullptr) {
         sent = store->find<Label>(Query().equal("accountId", account->id()).equal("role", "sent"));
-        if (sent == nullptr) {
-            throw SyncException("no-sent-folder", "Mailspring doesn't know which folder to use for sent mail. Visit Preferences > Folders to assign a sent folder.", false);
-        }
+    }
+    if (sent == nullptr && isGmail) {
+        // The user can hide Sent Mail from IMAP. Gmail's SMTP still files the copy in All Mail
+        // with \Sent, and a copy appended there gets \Sent below.
+        sent = store->find<Folder>(Query().equal("accountId", account->id()).equal("role", "all"));
+        sentIsGmailAllMail = sent != nullptr;
+    }
+    if (sent == nullptr) {
+        throw SyncException("no-sent-folder", "Mailspring doesn't know which folder to use for sent mail. Visit Preferences > Folders to assign a sent folder.", false);
     }
     String * sentPath = AS_MCSTR(sent->path());
     logger->info("-- Identified `sent` folder: {}", sent->path());
@@ -2211,15 +2760,22 @@ void TaskProcessor::performRemoteSendDraft(Task * task) {
 
     for (json & fileJSON : draft.files()) {
         File file{fileJSON};
-        string root = MailUtils::getEnvUTF8("CONFIG_DIR_PATH") + FS_PATH_SEP + "files";
-        string path = MailUtils::pathForFile(root, &file, false);
-        
+        string path = MailUtils::pathForFile(MailUtils::filesRootPath(), &file, false);
+        // attachmentWithContentsOfFile reads a missing file as an empty attachment, which would go out as 0 bytes.
+        std::error_code ec;
+        if (!std::filesystem::exists(std::filesystem::u8path(path), ec)) {
+            throw SyncException("send-failed", "The attachment \"" + file.filename() + "\" is missing from Mailspring's files. Remove it from the draft and attach it again.", false);
+        }
+
 #ifdef _MSC_VER
         wstring_convert<codecvt_utf8<wchar_t>, wchar_t> convert;
         Attachment * a = Attachment::attachmentWithContentsOfFile(AS_WIDE_MCSTR(convert.from_bytes(path)));
 #else
         Attachment * a = Attachment::attachmentWithContentsOfFile(AS_MCSTR(path));
 #endif
+
+        // mailcore names the attachment after the path, whose last part is the name on disk.
+        a->setFilename(AS_MCSTR(file.filename()));
 
         if (file.contentId().is_string()) {
             a->setContentID(AS_MCSTR(file.contentId().get<string>()));
@@ -2233,54 +2789,26 @@ void TaskProcessor::performRemoteSendDraft(Task * task) {
     // Save the message data / body we'll write to the sent folder
     Data * messageDataForSent = builder.data();
 
-    /*
-    OK! If we've reached this point we're going to deliver the message. To do multisend,
-    we need to hit the SMTP gateway more than once. If one request fails we stop and mark
-    the task as failed, but keep track of who got the message.
-    */
+    bool viaGraph = account->sendsViaGraph();
 
-    SMTPSession smtp;
-    SMTPProgress sprogress;
-    MailUtils::configureSessionForAccount(smtp, account);
-    string succeeded;
-
-    if (multisend) {
-        logger->info("-- Sending customized message bodies to each recipient:");
-
-        for (json::iterator it = perRecipientBodies.begin(); it != perRecipientBodies.end(); ++it) {
-            if (it.key() == "self") {
-                continue;
-            }
-            
-            logger->info("--- Sending to {}", it.key());
+    if (viaGraph) {
+        // Graph sends one message to every recipient and has no separate envelope, so the only
+        // separate body it can use is `self`, for the Sent copy. Recipients get the draft's body.
+        if (multisend && perRecipientBodies.size() > 1) {
+            throw SyncException("send-failed", "Separate per-recipient bodies cannot be sent through Microsoft Graph.", false);
+        }
+        if (multisend) {
             if (plaintext) {
-                builder.setTextBody(AS_MCSTR(it.value().get<string>()));
+                builder.setTextBody(AS_MCSTR(body));
             } else {
-                builder.setHTMLBody(AS_MCSTR(it.value().get<string>()));
+                builder.setHTMLBody(AS_MCSTR(body));
             }
-            Address * to = Address::addressWithMailbox(AS_MCSTR(it.key()));
-            Data * messageData = builder.data();
-            smtp.sendMessage(builder.header()->from(), Array::arrayWithObject(to), messageData, &sprogress, &err);
-            if (err != ErrorNone) {
-                break;
-            }
-            succeeded += "\n - " + it.key();
         }
-
+        builder.header()->setBcc(Array::array());
+        logger->info("-- Sending through Microsoft Graph:");
+        _sendViaGraph(account, builder, bcc);
     } else {
-        logger->info("-- Sending a single message body to all recipients:");
-        smtp.sendMessage(messageDataForSent, &sprogress, &err);
-    }
-    
-    if (err != ErrorNone) {
-        int e = smtp.lastLibetpanError();
-        string es = LibEtPanCodeToTypeMap.count(e) ? LibEtPanCodeToTypeMap[e] : to_string(e);
-        logger->info("-X An SMTP error occurred: {} LibEtPan code: {}", ErrorCodeToTypeMap[err], es);
-        if (succeeded.size() > 0) {
-            throw SyncException("send-partially-failed", ErrorCodeToTypeMap[err] + ":::" + succeeded, false);
-        } else {
-            throw SyncException("send-failed", ErrorCodeToTypeMap[err], false);
-        }
+        _sendViaSMTP(account, builder, messageDataForSent, perRecipientBodies, plaintext, multisend);
     }
     
     /* 
@@ -2291,11 +2819,12 @@ void TaskProcessor::performRemoteSendDraft(Task * task) {
 
      /* Next, scan the sent folder for the message(s) we just sent through the SMTP
      gateway and clean them up. Some mail servers automatically place messages in the sent
-     folder, others don't.
+     folder, others don't. A Graph send leaves none (delete-after-submit), so it goes straight
+     to the APPEND below.
      */
     uint32_t sentFolderMessageUID = 0;
     bool appendedToSent = false;
-    {
+    if (!viaGraph) {
         // Exchange Online files its copy 0.5-3.5 s after the SMTP 250, sometimes 6-8 s, and
         // was seen to take ~3 min (76 sends, 2026-09-27); Gmail, Yahoo and Zoho file one too,
         // iCloud and Fastmail by default do not. A Sent folder where a copy has turned up
@@ -2304,18 +2833,7 @@ void TaskProcessor::performRemoteSendDraft(Task * task) {
         bool serverSaves = sent->localStatus().count(LS_SERVER_SAVES_SENT) > 0;
         vector<int> delays = serverSaves ? vector<int>{0, 1, 1, 2, 2, 3, 3} : vector<int>{0, 1, 1, 2};
         size_t expected = multisend ? perRecipientBodies.size() - 1 : 1;
-        IndexSet * uids = IndexSet::indexSet();
-        for (int delay : delays) {
-            if (delay) {
-                logger->info("-- Found {} of {} copies. Sleeping {} to wait for sent folder to settle...", uids->count(), expected, delay);
-                std::this_thread::sleep_for(std::chrono::seconds(delay));
-            }
-            uids->removeAllIndexes();
-            session->findUIDsOfRecentHeaderMessageID(sentPath, AS_MCSTR(draft.headerMessageId()), uids);
-            if (uids->count() >= expected) {
-                break;
-            }
-        }
+        IndexSet * uids = _waitForSentCopies(session, sentPath, draft.headerMessageId(), delays, expected);
 
         if (uids->count() > 0 && !serverSaves) {
             json initialLocalStatus = sent->localStatus();
@@ -2370,11 +2888,14 @@ void TaskProcessor::performRemoteSendDraft(Task * task) {
         // If the user is on Gmail and the thread had labels, apply those same
         // labels to the new sent message. Otherwise the thread moves /only/ to
         // the sent folder.
-        if (session->storedCapabilities()->containsIndex(IMAPCapabilityGmail)) {
+        if (isGmail && sentFolderMessageUID != 0) {
+            Array * xgmValues = Array::array();
+            if (sentIsGmailAllMail) {
+                xgmValues->addObject(MCSTR("\\Sent"));
+            }
             if (draft.threadId() != "") {
                 auto thread = store->find<Thread>(Query().equal("id", draft.threadId()));
                 if (thread) {
-                    Array * xgmValues = Array::array();
                     for (auto & l : thread->labels()) {
                         string role = l["role"].get<string>();
                         if (role == "inbox" || role == "sent" || role == "drafts") { continue; }
@@ -2382,11 +2903,13 @@ void TaskProcessor::performRemoteSendDraft(Task * task) {
                         logger->info("-- Will add label to new message: {}", xgm);
                         xgmValues->addObject(AS_MCSTR(xgm));
                     }
-                    session->storeLabelsByUID(sentPath, IndexSet::indexSetWithIndex(sentFolderMessageUID), IMAPStoreFlagsRequestKindAdd, xgmValues, &err);
-                    if (err != ErrorNone) {
-                        logger->error("-X IMAP Error: {}. Could not add labels to new message in sent folder. This means the thread may disappear from the inbox.", ErrorCodeToTypeMap[err]);
-                        err = ErrorNone;
-                    }
+                }
+            }
+            if (xgmValues->count() > 0) {
+                session->storeLabelsByUID(sentPath, IndexSet::indexSetWithIndex(sentFolderMessageUID), IMAPStoreFlagsRequestKindAdd, xgmValues, &err);
+                if (err != ErrorNone) {
+                    logger->error("-X IMAP Error: {}. Could not add labels to new message in sent folder. This means the thread may disappear from the inbox.", ErrorCodeToTypeMap[err]);
+                    err = ErrorNone;
                 }
             }
         }
@@ -2920,6 +3443,114 @@ static string base64PartBody(String * text) {
     return out;
 }
 
+/*
+ A slot as a person reads it: "Fri, Oct 9, 2026 at 2:30 PM to 3:00 PM CDT", crossing a day
+ "... at 11:00 PM to Sat, Oct 10, 2026 at 1:00 AM CDT", all-day "Fri, Oct 9, 2026" or
+ "Fri, Oct 9 to Sat, Oct 10, 2026" (DTEND is exclusive, RFC 5545 section 3.6.1). With a zone,
+ start and end are that zone's wall clock and it is named as written ("9:00 AM to 10:00 AM
+ America/Los_Angeles"), since the engine has no zone database; without one they are instants
+ read in this machine's zone. The recipient's calendar takes the exact instant from the
+ text/calendar part.
+ */
+static string readableSlot(time_t start, time_t end, bool allDay, const string & zone) {
+    auto read = [&zone](time_t when) {
+        struct tm parts {};
+#ifdef _MSC_VER
+        if (zone.empty()) localtime_s(&parts, &when); else gmtime_s(&parts, &when);
+#else
+        if (zone.empty()) localtime_r(&when, &parts); else gmtime_r(&when, &parts);
+#endif
+        return parts;
+    };
+    auto day = [](const struct tm & parts, bool withYear) {
+        char buffer[32];
+        strftime(buffer, sizeof(buffer), "%a, %b ", &parts);
+        string out = string(buffer) + to_string(parts.tm_mday);
+        return withYear ? out + ", " + to_string(parts.tm_year + 1900) : out;
+    };
+    auto clock = [](const struct tm & parts) {
+        char minute[4];
+        snprintf(minute, sizeof(minute), "%02d", parts.tm_min);
+        int hour = parts.tm_hour % 12 == 0 ? 12 : parts.tm_hour % 12;
+        return to_string(hour) + ":" + minute + (parts.tm_hour < 12 ? " AM" : " PM");
+    };
+    struct tm from = read(start);
+    if (allDay) {
+        // The exclusive DTEND is the midnight after the last day; a missing DTEND is one day.
+        struct tm to = read(end > start ? end - 1 : start);
+        bool sameDay = from.tm_year == to.tm_year && from.tm_yday == to.tm_yday;
+        return sameDay ? day(from, true) : day(from, false) + " to " + day(to, true);
+    }
+    char zoneHere[64];
+    strftime(zoneHere, sizeof(zoneHere), "%Z", &from);
+    string out = day(from, true) + " at " + clock(from);
+    if (end > start) {
+        struct tm to = read(end);
+        bool sameDay = from.tm_year == to.tm_year && from.tm_yday == to.tm_yday;
+        out += " to " + (sameDay ? clock(to) : day(to, true) + " at " + clock(to));
+    }
+    return out + " " + (zone.empty() ? string(zoneHere) : zone);
+}
+
+/** What places a DATE-TIME for readableSlot: a zoned value's wall clock, read as if UTC, else its instant. */
+static time_t slotSeconds(Date value) {
+    if (!value.TzId.empty()) {
+        value.IsUTC = true;
+    }
+    return value.toUnix();
+}
+
+static string readableSlot(ICalendarEvent * event) {
+    time_t from = slotSeconds(event->DtStart);
+    time_t to = event->DtEnd.IsEmpty() ? from + (event->EndUnix() - event->DtStart.toUnix())
+                                       : slotSeconds(event->DtEnd);
+    return readableSlot(from, to, !event->DtStart.WithTime, event->DtStart.TzId);
+}
+
+/*
+ The slot the organizer last sent for what a COUNTER counters, from the calendar's copy of the
+ invitation; empty when no calendar holds the UID. A COUNTER names only the proposed time
+ (RFC 5546 section 3.2.7). Each row stores the whole resource, so the countered occurrence is
+ the exception VEVENT whose RECURRENCE-ID it names, otherwise an unmoved occurrence starting
+ at that RECURRENCE-ID for the series' duration, and without a RECURRENCE-ID the master.
+ */
+static string currentSlotOfCountered(MailStore * store, string accountId, ICalendarEvent * counter) {
+    auto rows = store->findAll<Event>(Query().equal("accountId", accountId).equal("icsuid", counter->UID));
+    if (rows.empty()) {
+        return "";
+    }
+    ICalendar stored(rows.front()->icsData());
+    Date countered;
+    if (!counter->RecurrenceId.empty()) {
+        countered = counter->RecurrenceId;
+        countered.TzId = counter->RecurrenceIdTzId;
+    }
+    ICalendarEvent * master = nullptr;
+    for (auto & vevent : stored.Events) {
+        if (vevent->UID != counter->UID) {
+            continue;
+        }
+        if (vevent->RecurrenceId.empty()) {
+            master = vevent;
+            continue;
+        }
+        Date recurrenceId;
+        recurrenceId = vevent->RecurrenceId;
+        if (!countered.IsEmpty() && recurrenceId.toUnix() == countered.toUnix()) {
+            return readableSlot(vevent);
+        }
+    }
+    if (!master) {
+        return "";
+    }
+    if (countered.IsEmpty()) {
+        return readableSlot(master);
+    }
+    time_t duration = master->EndUnix() - master->DtStart.toUnix();
+    time_t from = slotSeconds(countered);
+    return readableSlot(from, from + duration, !master->DtStart.WithTime, countered.TzId);
+}
+
 void TaskProcessor::performRemoteSendRSVP(Task * task) {
     AutoreleasePool pool;
     ErrorCode err = ErrorNone;
@@ -3009,6 +3640,13 @@ void TaskProcessor::performRemoteSendRSVP(Task * task) {
             "ICS COUNTER must contain the proposed DTSTART", false);
     }
 
+    // Exchange tells the organizer of an answer made on the user's copy, so a REPLY emailed beside
+    // it would be a second answer.
+    if (method == "REPLY" && account->syncsCalendarsViaGraph() &&
+        MicrosoftCalendarWorker(account).answerEvent(ics, icsRSVPStatus)) {
+        return;
+    }
+
     // The ICalendar library returns attendee as "Name <email>" or just "email"
     auto emailOf = [](const string & attendeeInfo) {
         size_t emailStart = attendeeInfo.find('<');
@@ -3057,6 +3695,12 @@ void TaskProcessor::performRemoteSendRSVP(Task * task) {
     string humanReadableText;
     if (method == "COUNTER") {
         humanReadableText = fromEmail + " proposed a new time for: " + eventSummary;
+        string current = currentSlotOfCountered(store, account->id(), event);
+        if (!current.empty()) {
+            humanReadableText += "\r\n\r\nCurrently: " + current;
+        }
+        humanReadableText += (current.empty() ? "\r\n\r\n" : "\r\n") +
+            string("Proposed: ") + readableSlot(event);
         if (task->data().count("comment")) {
             string comment = task->data()["comment"].get<string>();
             if (!comment.empty()) {
@@ -3138,10 +3782,11 @@ void TaskProcessor::performRemoteSendRSVP(Task * task) {
         if (!line.empty() && line.back() == '\r') {
             line.pop_back();
         }
-        // Skip Content-Type and Content-Transfer-Encoding headers (we'll add our own)
+        // Skip the MIME headers we write below for the multipart body
         string lowerLine = line;
         transform(lowerLine.begin(), lowerLine.end(), lowerLine.begin(), ::tolower);
-        if (lowerLine.find("content-type:") == 0 || lowerLine.find("content-transfer-encoding:") == 0) {
+        if (lowerLine.find("content-type:") == 0 || lowerLine.find("content-transfer-encoding:") == 0 ||
+            lowerLine.find("mime-version:") == 0) {
             continue;
         }
         newHeaders += line + "\r\n";
@@ -3157,21 +3802,33 @@ void TaskProcessor::performRemoteSendRSVP(Task * task) {
     Data * messageData = Data::dataWithBytes(messageStr.c_str(), (unsigned int)messageStr.length());
 
     // =========================================================================
-    // Send the RSVP via SMTP
+    // Send the RSVP through Microsoft Graph or SMTP
     // =========================================================================
+
+    logger->info("-- Sending RFC 6047-compliant {} to organizer {}",
+                 method == "REPLY" ? method + " (" + icsRSVPStatus + ")" : method, organizer);
+
+    if (account->sendsViaGraph()) {
+        // Nothing APPENDs a copy of an RSVP, so Exchange keeps its own in Sent Items, as it does
+        // for an answer sent through /accept.
+        _sendMIMEViaGraph(account, messageData, me, Array::array(), {}, false);
+        logger->info("-- {} sent successfully", method);
+        return;
+    }
 
     SMTPSession smtp;
     SMTPProgress sprogress;
     MailUtils::configureSessionForAccount(smtp, account);
-
-    logger->info("-- Sending RFC 6047-compliant {} to organizer {}",
-                 method == "REPLY" ? method + " (" + icsRSVPStatus + ")" : method, organizer);
     smtp.sendMessage(messageData, &sprogress, &err);
 
     if (err != ErrorNone) {
         int e = smtp.lastLibetpanError();
         string es = LibEtPanCodeToTypeMap.count(e) ? LibEtPanCodeToTypeMap[e] : to_string(e);
         logger->info("-X An SMTP error occurred: {} LibEtPan code: {}", ErrorCodeToTypeMap[err], es);
+        string advice = MailUtils::tlsFailureAdvice(err, smtp);
+        if (advice != "") {
+            logger->error("-X {}", advice);
+        }
         throw SyncException("send-failed", ErrorCodeToTypeMap[err], false);
     }
 

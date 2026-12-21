@@ -19,7 +19,6 @@
 #include "DavXML.hpp"
 #include "Event.hpp"
 #include "Calendar.hpp"
-#include "CalendarSyncWorker.hpp"
 
 #include <stdio.h>
 
@@ -33,17 +32,7 @@ using namespace std;
 
 typedef string ETAG;
 
-struct CalendarSyncRange {
-    time_t start;
-    time_t end;
-    string startStr;  // Formatted for CalDAV time-range filter
-    string endStr;
-};
-
-// The window of events kept in sync, shared by the CalDAV and Graph calendar workers.
-CalendarSyncRange getCalendarSyncRange();
-
-class DAVWorker : public CalendarSyncWorker {
+class DAVWorker {
     MailStore * store;
     shared_ptr<spdlog::logger> logger;
 
@@ -65,6 +54,7 @@ class DAVWorker : public CalendarSyncWorker {
     string cachedCalPrincipalPath = "";
 
     bool validateCachedAddressBook();
+    void removeContactsInBook(shared_ptr<ContactBook> ab);
 
     // Rate limiting state (shared for CalDAV and CardDAV)
     // Implements RFC 6585 (429) and RFC 7231 (Retry-After) compliance
@@ -75,14 +65,11 @@ class DAVWorker : public CalendarSyncWorker {
     void applyRateLimitDelay();
     void recordRequestSuccess();
     void recordRateLimitResponse(int httpCode, const string& retryAfter);
-    int parseRetryAfter(const string& retryAfter);
 
 public:
     shared_ptr<Account> account;
 
     DAVWorker(shared_ptr<Account> account);
-    
-    void run() override;
     
     shared_ptr<ContactBook> resolveAddressBook();
     string resolveCalendarHomeURL();
@@ -103,11 +90,13 @@ public:
     shared_ptr<Contact> ingestAddressDataNode(shared_ptr<DavXML> doc, xmlNodePtr node, bool & isGroup);
     void rebuildContactGroup(shared_ptr<Contact> contact);
 
-    void runCalendars() override;
+    void runCalendars();
     void runForCalendar(string id, string name, string path);
     bool runForCalendarWithSyncToken(string calendarId, string url, shared_ptr<Calendar> calendar, int retryCount = 0);
 
-    void writeAndResyncEvent(shared_ptr<Event> event);
+    bool storeServerCopy(const string & calendarId, const string & calendarUrl, const string & href);
+    bool answerHiddenInvitation(shared_ptr<Calendar> calendar, shared_ptr<Event> event, const string & icsData, const set<string> & ownAddresses);
+    void writeAndResyncEvent(shared_ptr<Event> event, const string & icsData, const string & baseEtag, const set<string> & ownAddresses);
     void deleteEvent(shared_ptr<Event> event);
 
     const string getAuthorizationHeader();

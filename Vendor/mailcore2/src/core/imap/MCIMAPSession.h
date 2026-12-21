@@ -70,6 +70,15 @@ namespace mailcore {
         // the connection actually failed. NULL when no handshake was rejected.
         virtual String * lastTLSErrorDescription();
 
+        // SHA-256 (lowercase hex) of a certificate the user accepted for this server. A
+        // certificate that fails validation is still used when it is exactly this one.
+        virtual void setAcceptedCertificateSHA256(String * sha256);
+        virtual String * acceptedCertificateSHA256();
+
+        // Certificates the server presented on the last TLS connection, leaf first, as DER
+        // Data. Kept after a certificate rejection so the caller can show it to the user.
+        virtual Array * lastCertificateChain();
+
         // Compatibility level the last connect() settled on. See
         // MAILSTREAM_SSL_COMPAT_* in libetpan's mailstream_ssl.h.
         virtual int tlsCompatibilityLevel();
@@ -139,6 +148,11 @@ namespace mailcore {
 
         virtual Data * fetchMessageByUID(String * folder, uint32_t uid,
                                          IMAPProgressCallback * progressCallback, ErrorCode * pError);
+        // One UID FETCH (BODY.PEEK[]) for the whole set. The result maps each UID the server
+        // answered for (Value, unsigned int) to the message's raw RFC 822 bytes (Data); a UID
+        // the server left out, typically one expunged since the caller's last scan, has no entry.
+        virtual HashMap * /* Value(uid) -> Data */ fetchMessagesRawByUID(String * folder, IndexSet * uids,
+                                                                        IMAPProgressCallback * progressCallback, ErrorCode * pError);
         virtual Data * fetchMessageByNumber(String * folder, uint32_t number,
                                             IMAPProgressCallback * progressCallback, ErrorCode * pError);
         virtual Data * fetchMessageAttachmentByUID(String * folder, uint32_t uid, String * partID,
@@ -177,6 +191,10 @@ namespace mailcore {
         
         virtual IndexSet * search(String * folder, IMAPSearchKind kind, String * searchString, ErrorCode * pError);
         virtual IndexSet * search(String * folder, IMAPSearchExpression * expression, ErrorCode * pError);
+        // Whether search() can send a non-ASCII term: as a non-synchronizing literal (RFC 7888).
+        virtual bool acceptsNonSynchronizingLiterals();
+        // Whether the server advertises SEARCH=FUZZY (RFC 6203).
+        virtual bool supportsFuzzySearch();
         virtual void getQuota(uint32_t *usage, uint32_t *limit, ErrorCode * pError);
         
         virtual bool setupIdle();
@@ -252,6 +270,8 @@ namespace mailcore {
         virtual bool isAutomaticConfigurationEnabled();
 
         virtual String * loginResponse();
+        // The response code (RFC 5530) of the reply that last refused a login, in upper case, or NULL.
+        virtual String * loginResponseCode();
         /** Filled by unparsed protocol data in case of ParseError (only for login for now). */
         virtual Data * unparsedResponseData();
         
@@ -287,6 +307,8 @@ namespace mailcore {
         bool mCheckCertificateEnabled;
         bool mObsoleteTLSAllowed;
         String * mLastTLSErrorDescription;
+        String * mAcceptedCertificateSHA256;
+        Array * mLastCertificateChain;
         bool mVoIPEnabled;
         char mDelimiter;
         IMAPNamespace * mDefaultNamespace;
@@ -314,7 +336,6 @@ namespace mailcore {
         uint64_t mModSequenceValue;
         unsigned int mFolderMsgCount;
         uint32_t mFirstUnseenUid;
-        bool mYahooServer;
         bool mCoremailServer;
         bool mRamblerRuServer;
         bool mHermesServer;
@@ -336,6 +357,7 @@ namespace mailcore {
         bool mShouldDisconnect;
         
         String * mLoginResponse;
+        String * mLoginResponseCode;
         String * mGmailUserDisplayName;
         Data * mUnparsedResponseData;
         

@@ -31,6 +31,8 @@
 using namespace nlohmann;
 using namespace std;
 
+class Calendar;
+
 struct Metadata {
     int version;
     string objectId;
@@ -268,7 +270,10 @@ public:
     }
     
     void remove(MailModel * model);
-    
+
+    // Returns how many events went with the calendar.
+    size_t removeCalendarAndEvents(Calendar * calendar);
+
     template<typename ModelClass>
     void remove(Query & query) {
         assertCorrectThread();
@@ -289,6 +294,10 @@ private:
 
     void _migrateToV10(bool freshDatabase, const string & verb);
     void _migrateToV11(bool announce);
+    void _migrateToV13();
+    void _migrateToV14(bool freshDatabase);
+    void _migrateToV16();
+    int _rekeySearchTable(const string & table, const string & modelTable, const vector<string> & columns);
     SQLite::Statement & _placementStatement(const string & key, const string & sql);
     template <typename... Binds>
     int _execPlacement(const string & key, const string & sql, const Binds &... binds);

@@ -15,6 +15,7 @@
 #include <stdio.h>
 
 #include <atomic>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <set>
@@ -63,12 +64,16 @@ public:
 
     SyncWorker(shared_ptr<Account> account);
     void configure();
+    string lastLoginResponse();
+    string lastLoginResponseCode();
+    void disconnect();
 
 #pragma mark Foreground Worker
 
 public:
     
-    void idleInterrupt();
+    // `whileLocked` runs under idleMtx, so whatever it emits precedes the next idle event.
+    void idleInterrupt(const std::function<void()> & whileLocked = nullptr);
     void idleQueueBodiesToSync(vector<string> & ids);
     void idleCycleIteration();
 
@@ -80,6 +85,7 @@ public:
     bool syncNow();
 
     void markAllFoldersBusy();
+    void releaseUnattemptedBodyFetches();
 
     std::vector<std::shared_ptr<Folder>> syncFoldersAndLabels();
 
